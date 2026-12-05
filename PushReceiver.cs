@@ -17,7 +17,7 @@ using Windows.UI.Notifications;
 
 internal static class Program
 {
-    private const string Version = "0.1.1";   // 版本号只在正式发版时修改（见本地 dev/DEVNOTES.md）
+    private const string Version = "0.1.2";   // 版本号只在正式发版时修改（见本地 dev/DEVNOTES.md）
     private const string Sc3LoginUrl = "https://bot.ftqq.com/login/by/sendkey";
     private const string Sc3InboxUrl = "https://bot.ftqq.com/sc3/push/index";
 
@@ -49,6 +49,11 @@ internal static class Program
 
     // ── 唯一一份字体表：所有界面字体都从这里取；禁止在各处 new Font(...) ──
     private static readonly Font FBase = MakeFont("Microsoft YaHei UI", 9F, FontStyle.Regular);
+    private static readonly Font FBaseUnder = MakeFont("Microsoft YaHei UI", 9F, FontStyle.Underline);  // 正文链接
+    private static readonly Font FBaseBold = MakeFont("Microsoft YaHei UI", 9F, FontStyle.Bold);        // 正文 **粗体**
+    private static readonly Font FBaseItalic = MakeFont("Microsoft YaHei UI", 9F, FontStyle.Italic);    // 正文 *斜体*
+    private static readonly Font FCardTitle = MakeFont("Microsoft YaHei UI", 9.5F, FontStyle.Bold);     // 结构化卡片小标题
+    private static readonly Font FCode = MakeFont("Consolas", 8.5F, FontStyle.Regular);                // 代码块
     private static readonly Font FSmall = MakeFont("Microsoft YaHei UI", 7.5F, FontStyle.Regular);
     private static readonly Font FChip = MakeFont("Microsoft YaHei UI", 8F, FontStyle.Regular);
     private static readonly Font FTag = MakeFont("Microsoft YaHei UI", 6.6F, FontStyle.Regular);
@@ -78,15 +83,14 @@ internal static class Program
         else if (align == 2) x = box.Right - ink.Width - ink.X;
         else x = box.X - ink.X;
         int y = box.Y + (box.Height - ink.Height) / 2 - ink.Y;
-        TextRenderer.DrawText(g, text, f, new Point(x, y), c, TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        Ui.Text(g, text, f, x, y, c);
         return ink.Width;
     }
 
     // 排版推进量：GDI 的推进宽（相邻元素排布用它，不能用墨迹宽 —— 墨迹不含左右边距）
     private static int TextAdvance(string text, Font f)
     {
-        return TextRenderer.MeasureText(text, f, new Size(int.MaxValue, int.MaxValue),
-            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width;
+        return Ui.Advance(text, f);
     }
 
     private static Rectangle IconInk(string glyph, Font f)
@@ -98,17 +102,14 @@ internal static class Program
         try
         {
             // 位图必须按文字实际尺寸分配：写死尺寸会把长字符串裁掉，量出的墨迹宽会偏小
-            Size need = TextRenderer.MeasureText(glyph, f, new Size(int.MaxValue, int.MaxValue),
-                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            int bw = Math.Min(4096, Math.Max(32, need.Width + 32));
-            int bh = Math.Min(512, Math.Max(32, need.Height + 32));
+            int bw = Math.Min(4096, Math.Max(32, Ui.Advance(glyph, f) + 32));
+            int bh = Math.Min(512, Math.Max(32, Ui.Height(f) + 32));
             using (Bitmap bm = new Bitmap(bw, bh))
             {
                 using (Graphics g2 = Graphics.FromImage(bm))
                 {
                     g2.Clear(Color.Black);
-                    TextRenderer.DrawText(g2, glyph, f, new Point(12, 12), Color.White,
-                        TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    Ui.Text(g2, glyph, f, 12, 12, Color.White);
                 }
                 int minx = 9999, miny = 9999, maxx = -1, maxy = -1;
                 for (int y = 0; y < bh; y++)
@@ -215,6 +216,11 @@ internal static class Program
             if (string.Equals(a, "--cleanup", StringComparison.OrdinalIgnoreCase))
             {
                 RunCleanupOnly();
+                return;
+            }
+            if (string.Equals(a, "--mdreport", StringComparison.OrdinalIgnoreCase))
+            {
+                RunMdReport();
                 return;
             }
             if (string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase))
@@ -340,14 +346,14 @@ internal static class Program
                 if (src != null) g.DrawIcon(src, new Rectangle(0, 0, 32, 32));
                 if (unread)
                 {
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    Ui.Smooth(g);
                     float d = 11f;                                // 红点直径（32px 图标的 ~34%，不再压住铃铛）
                     float ring = 2f;                              // 与图标同色的隔断环
                     float cx = 32f - 2f - d / 2f;                 // 圆心贴右上角，距边 2px
                     float cy = 2f + d / 2f;
-                    using (SolidBrush rb = new SolidBrush(Color.FromArgb(0x4a, 0x5a, 0xc8)))
+                    using (SolidBrush rb = new SolidBrush(CTrayDotRing))
                         g.FillEllipse(rb, cx - d / 2f - ring, cy - d / 2f - ring, d + ring * 2f, d + ring * 2f);
-                    using (SolidBrush db = new SolidBrush(Color.FromArgb(0xe5, 0x48, 0x4d)))
+                    using (SolidBrush db = new SolidBrush(CTrayDotCore))
                         g.FillEllipse(db, cx - d / 2f, cy - d / 2f, d, d);
                 }
             }
@@ -1264,7 +1270,7 @@ internal static class Program
 
     private sealed class DarkColors : ProfessionalColorTable
     {
-        public override Color MenuItemSelected { get { return Color.FromArgb(0x2f, 0x33, 0x3a); } }
+        public override Color MenuItemSelected { get { return CMenuSelBg; } }
         public override Color MenuItemBorder { get { return CBorderStrong; } }
         public override Color ToolStripDropDownBackground { get { return CPanel2; } }
         public override Color ImageMarginGradientBegin { get { return CPanel2; } }
@@ -1400,26 +1406,40 @@ internal static class Program
             f.ForeColor = CText;
             f.Font = fontBase;
 
+            // 设置页所有纵向位置都由这条链推导（改间距只动 Layout.Gap*，不再逐个改 y）
+            int pageH = f.ClientSize.Height;
+            VStack page = new VStack(Metrics.PadSide, Metrics.PadTop, f.ClientSize.Width - Metrics.PadSide * 2);
+            Rectangle rKeyLbl = page.Take(Metrics.LabelH);
+            page.Gap(Metrics.Gap1 + 2);
+            Rectangle rKeyBox = page.Take(424, Metrics.FieldH);
+            page.Gap(Metrics.Gap2);
+            Rectangle rGetKey = page.Take(194, Metrics.BtnH);
+            page.Gap(Metrics.Gap4);
+            Rectangle rSep = page.Take(Metrics.SepH);
+            page.Gap(Metrics.Gap3);
+            Rectangle rCheck = page.Take(Metrics.CheckH);
+            page.Gap(Metrics.Gap3);
+            Rectangle rNum = page.Take(Metrics.CtrlH);
+            page.Gap(Metrics.Gap3);
+            Rectangle rStatus = page.Take(Metrics.StatusH);
+
             Label lblKey = new Label();
             lblKey.Text = "SendKey（sc3.ft07.com 登录后到 SendKey 页面复制账号主 SendKey）";
-            lblKey.SetBounds(20, 16, 604, 20);
+            lblKey.Bounds = rKeyLbl;
+            lblKey.TextAlign = ContentAlignment.MiddleLeft;
             lblKey.ForeColor = CMuted;
             lblKey.Font = fontSmall;
 
             Panel keyWrap = new Panel();
-            keyWrap.SetBounds(20, 40, 424, 34);
+            keyWrap.Bounds = rKeyBox;
             keyWrap.BackColor = CField;
             keyWrap.Paint += delegate(object s2, PaintEventArgs e2)
             {
                 Graphics kg = e2.Graphics;
                 using (SolidBrush pb = new SolidBrush(keyWrap.Parent != null ? keyWrap.Parent.BackColor : CPanel))
                     kg.FillRectangle(pb, keyWrap.ClientRectangle);
-                kg.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(new Rectangle(0, 0, keyWrap.Width - 1, keyWrap.Height - 1), 8))
-                {
-                    using (SolidBrush b = new SolidBrush(CField)) kg.FillPath(b, path);
-                    using (Pen pen = new Pen(CBorder)) kg.DrawPath(pen, path);
-                }
+                Ui.Smooth(kg);
+                Ui.Surface(kg, new Rectangle(0, 0, keyWrap.Width - 1, keyWrap.Height - 1), Ui.RadiusCard, Ui.SurfaceKind.Field);
             };
 
             TextBox keyBox = new TextBox();
@@ -1443,30 +1463,37 @@ internal static class Program
             };
             keyWrap.Controls.Add(eye);
 
-            Button getKey = FlatButton("打开 SendKey 页面", "\uE774", 20, 84, 194, false);
+            Button getKey = FlatButton("打开 SendKey 页面", "\uE774", rGetKey.X, rGetKey.Y, rGetKey.Width, false);
 
             Panel sep1 = new Panel();
-            sep1.SetBounds(20, 132, 604, 1);
+            sep1.Bounds = rSep;
             sep1.BackColor = CBorder;
 
-            CheckBox pollChk = FlatCheckBox("启用 Server酱³ 收件箱轮询", 20, 146, 260, _pollEnabled);
+            CheckBox pollChk = FlatCheckBox("启用 Server酱³ 收件箱轮询", rCheck.X, rCheck.Y, 260, _pollEnabled);
 
-            CheckBox tagChk = FlatCheckBox("通知标题显示 [标签]", 300, 146, 260, _toastTag);
+            CheckBox tagChk = FlatCheckBox("通知标题显示 [标签]", rCheck.X + 280, rCheck.Y, 260, _toastTag);
 
             Label verLabel = new Label();
             verLabel.Text = "版本 " + Version;
-            verLabel.SetBounds(20, 400, 220, 18);
+            verLabel.TextAlign = ContentAlignment.MiddleLeft;
+            int verY = Math.Min(pageH - Metrics.FooterH - Metrics.Gap3 - 18, rStatus.Bottom + Metrics.Gap3);
+            verLabel.SetBounds(Metrics.PadSide, verY, 220, 18);
+            // 内容变高时窗口跟着长高（固定对话框也能自适内容），不再让版本号与底栏重叠
+            int needH = Math.Max(pageH, rStatus.Bottom + Metrics.Gap3 + 18 + Metrics.Gap3 + Metrics.FooterH);
+            if (needH != pageH) { f.ClientSize = new Size(f.ClientSize.Width, needH); pageH = needH; }
+            verLabel.TextAlign = ContentAlignment.MiddleLeft;
             verLabel.ForeColor = CDim;
             verLabel.Font = fontSmall;
 
             Label lblInt = new Label();
             lblInt.Text = "轮询间隔（秒）";
-            lblInt.SetBounds(20, 186, 100, 22);
+            lblInt.SetBounds(Metrics.PadSide, rNum.Y + (Metrics.CtrlH - Metrics.LabelH) / 2, 100, Metrics.LabelH);
+            lblInt.TextAlign = ContentAlignment.MiddleLeft;
             lblInt.ForeColor = CMuted;
             lblInt.Font = fontSmall;
 
             NumberField interval = new NumberField();
-            interval.SetBounds(128, 182, 100, 28);
+            interval.SetBounds(Metrics.PadSide + 108, rNum.Y, 100, Metrics.CtrlH);
             interval.Minimum = PollMinSeconds;
             interval.Maximum = PollMaxSeconds;
             interval.Value = Math.Min(PollMaxSeconds, Math.Max(PollMinSeconds, _pollInterval));
@@ -1475,35 +1502,33 @@ internal static class Program
             Color[] statusColors = new Color[] { CText, CMuted, COk };
 
             Panel statusCard = new Panel();
-            statusCard.SetBounds(20, 224, 604, 106);
+            statusCard.Bounds = rStatus;
             statusCard.BackColor = CPanel2;
             statusCard.Paint += delegate(object s2, PaintEventArgs e2)
             {
                 using (SolidBrush pb = new SolidBrush(statusCard.Parent != null ? statusCard.Parent.BackColor : statusCard.BackColor))
                     e2.Graphics.FillRectangle(pb, statusCard.ClientRectangle);
-                e2.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(new Rectangle(0, 0, statusCard.Width - 1, statusCard.Height - 1), 8))
-                {
-                    using (SolidBrush b = new SolidBrush(CPanel2)) e2.Graphics.FillPath(b, path);
-                    using (Pen pen = new Pen(CBorder)) e2.Graphics.DrawPath(pen, path);
-                }
+                Ui.Smooth(e2.Graphics);
+                Ui.Surface(e2.Graphics, new Rectangle(0, 0, statusCard.Width - 1, statusCard.Height - 1), Ui.RadiusCard, Ui.SurfaceKind.Panel);
                 for (int i = 0; i < statusLines.Length; i++)
                 {
                     if (string.IsNullOrEmpty(statusLines[i])) continue;
-                    TextRenderer.DrawText(e2.Graphics, statusLines[i], i == 0 ? fontBase : fontSmall,
-                        new Rectangle(14, 10 + i * 28, statusCard.Width - 28, 22), statusColors[i],
-                        TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    Font sf = i == 0 ? fontBase : fontSmall;
+                    DrawInk(e2.Graphics, statusLines[i], sf,
+                        new Rectangle(14, 10 + i * 28, statusCard.Width - 28, Ui.Height(sf)), statusColors[i], 0);
                 }
             };
 
             Panel footer = new Panel();
             footer.Dock = DockStyle.Bottom;
-            footer.Height = 56;
+            footer.Height = Metrics.FooterH;
             footer.BackColor = CPanel2;
-            Button test = FlatButton("测试连接", "\uE945", 20, 12, 118, false);
-            Button save = FlatButton("保存并同步", "\uE74E", 146, 12, 138, true);
-            Button sync = FlatButton("立即同步", "\uE72C", 292, 12, 118, false);
-            Button close = FlatButton("关闭", "\uE711", 418, 12, 96, false);
+            int fbtnY = (Metrics.FooterH - Metrics.BtnH) / 2;
+            int fbx = Metrics.PadSide;
+            Button test = FlatButton("测试连接", "\uE945", fbx, fbtnY, 118, false); fbx += 118 + Metrics.Gap2;
+            Button save = FlatButton("保存并同步", "\uE74E", fbx, fbtnY, 138, true); fbx += 138 + Metrics.Gap2;
+            Button sync = FlatButton("立即同步", "\uE72C", fbx, fbtnY, 118, false); fbx += 118 + Metrics.Gap2;
+            Button close = FlatButton("关闭", "\uE711", fbx, fbtnY, 96, false);
             footer.Controls.Add(test);
             footer.Controls.Add(save);
             footer.Controls.Add(sync);
@@ -1758,7 +1783,7 @@ internal static class Program
             DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
             int caption = ColorRef(CPanel2);
             DwmSetWindowAttribute(handle, 35, ref caption, sizeof(int));
-            int textColor = ColorRef(Color.FromArgb(0xe8, 0xea, 0xed));
+            int textColor = ColorRef(CText);
             DwmSetWindowAttribute(handle, 36, ref textColor, sizeof(int));
             int borderColor = ColorRef(CBorder);
             DwmSetWindowAttribute(handle, 34, ref borderColor, sizeof(int));
@@ -1766,6 +1791,7 @@ internal static class Program
         catch { }
     }
 
+    // [PALETTE-BEGIN] 唯一一份调色板：所有颜色只允许在这里定义，其它地方引用名字
     private static readonly Color CBg = Color.FromArgb(0x15, 0x16, 0x1a);
     private static readonly Color CPanel = Color.FromArgb(0x1e, 0x20, 0x24);
     private static readonly Color CPanel2 = Color.FromArgb(0x1b, 0x1d, 0x21);
@@ -1795,6 +1821,183 @@ internal static class Program
     private static readonly Color CChipSelText = Color.FromArgb(0xb9, 0xc6, 0xff);
     private static readonly Color CChipUnselBg = Color.FromArgb(0x22, 0x25, 0x2a);
     private static readonly Color CChipUnselText = Color.FromArgb(0xa9, 0xb0, 0xb9);
+    // 详情卡片与链接（2026-12-06：通知内容卡片化 + 超链接；同一语义只允许这一处定义）
+    private static readonly Color CCard = Color.FromArgb(0x23, 0x26, 0x2b);
+    private static readonly Color CCardLine = Color.FromArgb(0x2f, 0x33, 0x3a);
+    private static readonly Color CLinkHover = Color.FromArgb(0x2b, 0x30, 0x39);
+    private static readonly Color CLinkText = Color.FromArgb(0xa9, 0xb8, 0xff);
+    private static readonly Color CCard2 = Color.FromArgb(0x1c, 0x1f, 0x24);       // 正文里的小卡片（比大卡片更内凹）
+    private static readonly Color CCard2Line = Color.FromArgb(0x2b, 0x2f, 0x36);
+    private static readonly Color CCodeBg = Color.FromArgb(0x16, 0x18, 0x1d);
+    private static readonly Color CPreviewSel = Color.FromArgb(0x8b, 0x92, 0x9c);   // 列表预览：选中行
+    private static readonly Color CPreviewDim = Color.FromArgb(0x63, 0x69, 0x72);   // 列表预览：普通行
+    // 控件状态色（原先各自内联，值不变，只是收敛到一处）
+    private static readonly Color CIconMuted = Color.FromArgb(0xc2, 0xc8, 0xd1);    // 眼睛等次要图标
+    private static readonly Color CSelectBg = Color.FromArgb(0x4a, 0x59, 0x9e);     // 输入框选中高亮
+    private static readonly Color CCapsuleTrack = Color.FromArgb(0x14, 0x16, 0x1a); // 胶囊滚动条轨道
+    private static readonly Color CCapsuleThumb = Color.FromArgb(0x7b, 0x84, 0x93); // 胶囊滑块（悬停/拖动）
+    private static readonly Color CCapsuleThumbDim = Color.FromArgb(0x4d, 0x54, 0x5e);
+    private static readonly Color CBtnPrimaryBg = Color.FromArgb(0x3d, 0x4b, 0x86);
+    private static readonly Color CBtnPrimaryDown = Color.FromArgb(0x33, 0x3f, 0x74);
+    private static readonly Color CBtnPrimaryHover = Color.FromArgb(0x4a, 0x59, 0x9e);
+    private static readonly Color CBtnBg = Color.FromArgb(0x26, 0x29, 0x2e);
+    private static readonly Color CBtnDown = Color.FromArgb(0x1f, 0x22, 0x27);
+    private static readonly Color CBtnHover = Color.FromArgb(0x2f, 0x33, 0x3a);
+    private static readonly Color CBtnDisabledBg = Color.FromArgb(0x21, 0x23, 0x27);
+    private static readonly Color CBtnDisabledLine = Color.FromArgb(0x2c, 0x2f, 0x34);
+    private static readonly Color CBtnDisabledText = Color.FromArgb(0x60, 0x65, 0x6c);
+    private static readonly Color CCaptionCloseHover = Color.FromArgb(0xc4, 0x2b, 0x1c);
+    private static readonly Color CCaptionCloseDown = Color.FromArgb(0xa8, 0x24, 0x18);
+    private static readonly Color CCaptionHover = Color.FromArgb(0x33, 0x37, 0x3e);
+    private static readonly Color CCaptionDown = Color.FromArgb(0x2a, 0x2e, 0x35);
+    private static readonly Color CCheckLine = Color.FromArgb(0x4a, 0x50, 0x58);   // 复选框未选中描边
+    private static readonly Color CTagPanelBg = Color.FromArgb(0x16, 0x18, 0x1c);   // 标签筛选栏底色
+    private static readonly Color CTagSep = Color.FromArgb(0x3a, 0x3f, 0x47);       // 标签筛选栏分隔线
+    private static readonly Color CBodyText = Color.FromArgb(0xd7, 0xda, 0xe0);     // 原文模式正文色
+    private static readonly Color CTrayDotRing = Color.FromArgb(0x4a, 0x5a, 0xc8);  // 托盘红点的隔断环
+    private static readonly Color CTrayDotCore = Color.FromArgb(0xe5, 0x48, 0x4d);  // 托盘红点
+    private static readonly Color CMenuSelBg = Color.FromArgb(0x2f, 0x33, 0x3a);    // 托盘菜单选中项
+    // [PALETTE-END]
+
+    // [UI-ENTRY-BEGIN] 唯一一处允许直接调用 TextRenderer 的地方（量与画都在这里）
+    // 目的：同一语义（写字 / 量字）只有一处实现；控件里禁止再出现 TextRenderer.*，
+    // build.ps1 的 UI-GUARD 会把这类调用当成失败。
+    private static class Ui
+    {
+        // 圆角与间距只允许这几个档位（禁止各处随手写 5/6/7/8 混用）
+        public const int RadiusCard = 8;    // 卡片 / 输入框 / 按钮
+        public const int RadiusSmall = 6;   // 代码块等内嵌小块
+        public const int RadiusBar = 3;     // 进度条
+        public const int RadiusKnob = 5;    // 分段开关的滑块
+        public const int RadiusCheck = 3;   // 复选框
+        public const int PillH = 19;        // 列表 tag chip 与详情徽标统一高度
+        public const int GapXS = 6;         // 同一行内小间距
+        // 列表行几何（唯一来源：行内所有元素都按这些中心/顶边摆放）
+        public const int RowPadX = 16;      // 行左右内边距
+        public const int RowTitleCy = 16;   // 标题中心（相对行顶）
+        public const int RowPrevCy = 37;    // 预览中心
+        public const int RowMetaTop = 51;   // tag / 时间行顶边
+        public const int RowSepInset = 8;   // 行分隔线左右缩进
+        // 推进宽（排版续接用）：禁止逐字累加（单字量测含每次调用的固定开销，会把可用宽度压低三到四成）
+        public static int Advance(string s, Font f)
+        {
+            return TextRenderer.MeasureText(s, f, new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width;
+        }
+        // 行高：同一个字形量一次，避免各控件用不同字串把行高量化成不同值
+        public static int Height(Font f)
+        {
+            return TextRenderer.MeasureText("Hg", f, new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Height;
+        }
+        // 按坐标落笔（坐标由墨迹框推导）
+        public static void Text(Graphics g, string s, Font f, int x, int y, Color c)
+        {
+            TextRenderer.DrawText(g, s, f, new Point(x, y), c,
+                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        }
+        public static void Text(Graphics g, string s, Font f, int x, int y, Color c, TextFormatFlags flags)
+        {
+            TextRenderer.DrawText(g, s, f, new Point(x, y), c,
+                flags | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        }
+        // 盒内落笔（省略号 / 单行 / 左对齐由 GDI 处理）
+        public static void Text(Graphics g, string s, Font f, Rectangle box, Color c, TextFormatFlags flags)
+        {
+            TextRenderer.DrawText(g, s, f, box, c, flags);
+        }
+        // 圆角底：填充 + 描边只有这一处实现（各控件不再各写一遍 FillPath/DrawPath）
+        public static void Pill(Graphics g, Rectangle r, int radius, Color fill, Color line)
+        {
+            using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(r, radius))
+            {
+                if (!fill.IsEmpty) using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, path);
+                if (!line.IsEmpty) using (Pen pen = new Pen(line)) g.DrawPath(pen, path);
+            }
+        }
+        // 背景形制：卡片 / 内凹块 / 面板 / 输入框 只允许这几种（填充+描边成对固定，禁止各处自由配色）
+        public enum SurfaceKind { Card, Inset, Panel, Field }
+        public static void Surface(Graphics g, Rectangle r, int radius, SurfaceKind kind)
+        {
+            Color fill, line;
+            switch (kind)
+            {
+                case SurfaceKind.Inset: fill = CCard2; line = CCard2Line; break;
+                case SurfaceKind.Panel: fill = CPanel2; line = CBorder; break;
+                case SurfaceKind.Field: fill = CField; line = CBorder; break;
+                default: fill = CCard; line = CCardLine; break;
+            }
+            Pill(g, r, radius, fill, line);
+        }
+        // 抗锯齿开关：自绘控件统一从这里开（圆角/圆点/斜线才不会有台阶）
+        public static void Smooth(Graphics g)
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        }
+    }
+    // [UI-ENTRY-END]
+
+    // ── 排版尺度：间距/行高只允许这几个档位，设置页等布局一律按链式推导，禁止再写死坐标 ──
+    private static class Metrics
+    {
+        public const int PadSide = 20;      // 页面左右内边距
+        public const int PadTop = 16;       // 页面顶部内边距
+        public const int Gap1 = 4;          // 标签与控件
+        public const int Gap2 = 8;          // 同一组内的控件之间
+        public const int Gap3 = 12;         // 分组之间
+        public const int Gap4 = 16;         // 分区之间
+        public const int LabelH = 20;       // 说明文字行高
+        public const int FieldH = 34;       // 输入框容器高度
+        public const int BtnH = 32;         // 按钮高度
+        public const int CtrlH = 28;        // 数字框等小控件高度
+        public const int CheckH = 24;       // 复选框行高
+        public const int SepH = 1;          // 分隔线粗细
+        public const int StatusH = 106;     // 状态卡高度
+        public const int FooterH = 56;      // 底栏高度
+        public const int SidebarW = 320;    // 左侧栏宽度
+        public const int TitleBarH = 38;    // 主窗口自绘标题栏高度
+        public const int CatHeadH = 36;     // 「标签分类」行高度
+        public const int CatBtnH = 26;      // 该行右侧三个小按钮高度
+        public const int ListHeadH = 30;    // 「通知」行高度
+        public const int MetaH = 26;        // 详情 meta 行高度
+        public const int DetailFooterH = 52;
+        public const int HostPadX = 14;     // 详情卡外层留白
+        public const int HostPadY = 12;
+        public const int CardPadX = 16;     // 详情卡内边距（左右一致）
+        public const int CardPadY = 10;
+        public const int CardPadBottom = 8;
+        public const int ScrollW = 13;      // 胶囊滚动条宽度（右侧留白要把它算进去）
+        public const int BodyPadTop = 6;    // 正文区上方留白
+        public const int SepHair = 1;       // 细分隔线
+        // 正文卡（CardBody）内部尺度
+        public const int CardPad = 10;      // 正文小卡内边距
+        public const int CardParaGap = 8;   // 段落空行
+        public const int CodeLineH = 16;
+        public const int CodePadY = 5;
+        public const int CodePadX = 10;
+        public const int QuoteIndent = 16;
+        public const int ListIndent = 14;
+        public const int RowH = 80;         // 列表行高（与 Ui.RowTitleCy 等配套）
+        public const int LineGap = 3;       // 正文行距
+        public const int PillPadX = 9;      // 胶囊左右内边距（宽度 = 墨迹 + 2×它）
+        public const int BadgePadX = 8;     // 徽标左右内边距
+        public const int CardBottomExtra = 6;
+        public const double KvLabelCap = 0.42;   // 键值网格标签列最多占正文宽度的比例
+        public const int TableColCap = 260;      // 表格单列最宽
+        public const int TableColMin = 40;
+    }
+
+    // 链式纵向布局：每个控件从游标取位置，取完游标自动下移；间距只能走 Layout.Gap*
+    private sealed class VStack
+    {
+        public int X;
+        public int W;
+        public int Y;
+        public VStack(int x, int y, int w) { X = x; Y = y; W = w; }
+        public Rectangle Take(int h) { Rectangle r = new Rectangle(X, Y, W, h); Y += h; return r; }
+        public Rectangle Take(int w, int h) { Rectangle r = new Rectangle(X, Y, w, h); Y += h; return r; }
+        public void Gap(int g) { Y += g; }
+    }
 
     private static System.Drawing.Drawing2D.GraphicsPath RoundRect(Rectangle r, int radius)
     {
@@ -1813,14 +2016,10 @@ internal static class Program
     private static void DrawChip(Graphics g, string text, int x, int y, Font font, out int usedWidth)
     {
         // 与筛选 chip 同一规则：宽度由墨迹派生（文字居中时左右内边距才对称）；高度保持原样
-        int w = IconInk(text, font).Width + 18;
-        int h = TextRenderer.MeasureText(text, font).Height + 4;
+        int w = IconInk(text, font).Width + Metrics.PillPadX * 2;
+        int h = Ui.PillH;
         Rectangle r = new Rectangle(x, y, w, h);
-        using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(r, h / 2))
-        {
-            using (SolidBrush b = new SolidBrush(CChipBg)) g.FillPath(b, path);
-            using (Pen pen = new Pen(CChipLine)) g.DrawPath(pen, path);
-        }
+        Ui.Pill(g, r, h / 2, CChipBg, CChipLine);
         DrawInk(g, text, font, r, CChipText, 1);
         usedWidth = w;
     }
@@ -1878,9 +2077,9 @@ internal static class Program
         {
             using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : CPanel2)) e.Graphics.FillRectangle(pb, ClientRectangle);
             Color back = Color.Empty;
-            if (Kind == 2 && (_hover || _down)) back = _down ? Color.FromArgb(0xa8, 0x24, 0x18) : Color.FromArgb(0xc4, 0x2b, 0x1c);
-            else if (_down) back = Color.FromArgb(0x2a, 0x2e, 0x35);
-            else if (_hover) back = Color.FromArgb(0x33, 0x37, 0x3e);
+            if (Kind == 2 && (_hover || _down)) back = _down ? CCaptionCloseDown : CCaptionCloseHover;
+            else if (_down) back = CCaptionDown;
+            else if (_hover) back = CCaptionHover;
             if (back != Color.Empty) using (SolidBrush b = new SolidBrush(back)) e.Graphics.FillRectangle(b, ClientRectangle);
             string g = Kind == 0 ? "\uE921" : (Kind == 1 ? (Maximized ? "\uE923" : "\uE922") : "\uE8BB");
             Font f = Glyph();
@@ -1918,12 +2117,10 @@ internal static class Program
             using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : CField))
                 e.Graphics.FillRectangle(pb, ClientRectangle);
             string g = Revealed ? "\uED1A" : "\uE7B3";
-            Color c = _hover ? Color.White : Color.FromArgb(0xc2, 0xc8, 0xd1);
+            Color c = _hover ? Color.White : CIconMuted;
             Font f = Glyph();
             Rectangle ink = IconInk(g, f);
-            TextRenderer.DrawText(e.Graphics, g, f,
-                new Point((Width - ink.Width) / 2 - ink.X, (Height - ink.Height) / 2 - ink.Y), c,
-                TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            Ui.Text(e.Graphics, g, f, (Width - ink.Width) / 2 - ink.X, (Height - ink.Height) / 2 - ink.Y, c);
         }
     }
 
@@ -1969,7 +2166,7 @@ internal static class Program
         {
             Graphics g = e.Graphics;
             using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : CPanel)) g.FillRectangle(pb, ClientRectangle);
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Ui.Smooth(g);
             using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(new Rectangle(0, 0, Width - 1, Height - 1), 8))
             {
                 using (SolidBrush b = new SolidBrush(CField)) g.FillPath(b, path);
@@ -1984,7 +2181,7 @@ internal static class Program
                 int hx = tb.X - 3;      // 与 DrawInk(align=0) 的落位一致：墨迹左缘落在 tb.X
                 int hy = tb.Y + (tb.Height - tInk.Height) / 2 - 3;
                 using (System.Drawing.Drawing2D.GraphicsPath sp = RoundRect(new Rectangle(hx, hy, tInk.Width + 6, tInk.Height + 6), 4))
-                using (SolidBrush sb2 = new SolidBrush(Color.FromArgb(0x4a, 0x59, 0x9e))) g.FillPath(sb2, sp);
+                using (SolidBrush sb2 = new SolidBrush(CSelectBg)) g.FillPath(sb2, sp);
             }
             DrawInk(g, shown, Font, tb, CText, 0);
             if (_editing && !_selectAll)
@@ -2137,18 +2334,18 @@ internal static class Program
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : Color.FromArgb(0x1b, 0x1d, 0x21)))
+            using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : CPanel2))
                 e.Graphics.FillRectangle(pb, ClientRectangle);
             int total = GetTotal != null ? GetTotal() : 0;
             int visible = GetVisible != null ? Math.Max(1, GetVisible()) : 1;
             if (total <= visible) { _thumb = Rectangle.Empty; return; }
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Ui.Smooth(e.Graphics);
             int w = 7;
             int x = (Width - w) / 2;
             _trackTop = 6;
             _trackHeight = Math.Max(24, Height - 12);
             using (System.Drawing.Drawing2D.GraphicsPath tp = RoundRect(new Rectangle(x, _trackTop, w, _trackHeight), w / 2))
-            using (SolidBrush tb = new SolidBrush(Color.FromArgb(0x14, 0x16, 0x1a)))
+            using (SolidBrush tb = new SolidBrush(CCapsuleTrack))
                 e.Graphics.FillPath(tb, tp);
             int thumbH = Math.Max(34, (int)((long)_trackHeight * visible / total));
             if (thumbH > _trackHeight) thumbH = _trackHeight;
@@ -2159,8 +2356,27 @@ internal static class Program
             int thumbY = _trackTop + (int)((long)(_trackHeight - thumbH) * first / _maxFirst);
             _thumb = new Rectangle(x, thumbY, w, thumbH);
             using (System.Drawing.Drawing2D.GraphicsPath hp = RoundRect(_thumb, w / 2))
-            using (SolidBrush hb = new SolidBrush(_drag || _hover ? Color.FromArgb(0x7b, 0x84, 0x93) : Color.FromArgb(0x4d, 0x54, 0x5e)))
+            using (SolidBrush hb = new SolidBrush(_drag || _hover ? CCapsuleThumb : CCapsuleThumbDim))
                 e.Graphics.FillPath(hb, hp);
+        }
+    }
+
+    // 圆角卡片容器：只负责底色与描边，子控件靠 Padding 躲开圆角
+    private sealed class CardPanel : Panel
+    {
+        public int Radius = 8;
+
+        public CardPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = CCard;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Ui.Smooth(e.Graphics);
+            Rectangle body = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            Ui.Surface(e.Graphics, body, Radius, Ui.SurfaceKind.Card);
         }
     }
 
@@ -2340,8 +2556,29 @@ internal static class Program
     private sealed class WheelRich : RichTextBox
     {
         public event EventHandler Wheeled;
+        // 由查看器注入：该字符下标是否落在正文链接区间内（用于 hover 手型光标）
+        public Func<int, bool> IsLinkAt;
+
+        // 链接上手型：只改 OnMouseMove 会被 RichEdit 的 WM_SETCURSOR 立刻改回 I 形，必须在 WM_SETCURSOR 里直接接管
+        private bool OverLink()
+        {
+            if (IsLinkAt == null) return false;
+            Point p = PointToClient(System.Windows.Forms.Cursor.Position);
+            if (!ClientRectangle.Contains(p)) return false;
+            int ci = -1;
+            try { ci = GetCharIndexFromPosition(p); }
+            catch { return false; }
+            return ci >= 0 && IsLinkAt(ci);
+        }
+
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x0020 && OverLink())
+            {
+                System.Windows.Forms.Cursor.Current = Cursors.Hand;
+                m.Result = (IntPtr)1;
+                return;
+            }
             if (m.Msg == WM_MOUSEWHEEL)
             {
                 int delta = (short)((long)m.WParam >> 16);
@@ -2396,18 +2633,14 @@ internal static class Program
             using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : BackColor))
                 e.Graphics.FillRectangle(pb, ClientRectangle);
             Color back, line, fore;
-            if (Primary) { back = Color.FromArgb(0x3d, 0x4b, 0x86); line = CAccentLine; fore = Color.White; }
-            else { back = Color.FromArgb(0x26, 0x29, 0x2e); line = CBorderStrong; fore = CTextStrong; }
-            if (!Enabled) { back = Color.FromArgb(0x21, 0x23, 0x27); line = Color.FromArgb(0x2c, 0x2f, 0x34); fore = Color.FromArgb(0x60, 0x65, 0x6c); }
-            else if (_down) back = Primary ? Color.FromArgb(0x33, 0x3f, 0x74) : Color.FromArgb(0x1f, 0x22, 0x27);
-            else if (_hover) back = Primary ? Color.FromArgb(0x4a, 0x59, 0x9e) : Color.FromArgb(0x2f, 0x33, 0x3a);
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            if (Primary) { back = CBtnPrimaryBg; line = CAccentLine; fore = Color.White; }
+            else { back = CBtnBg; line = CBorderStrong; fore = CTextStrong; }
+            if (!Enabled) { back = CBtnDisabledBg; line = CBtnDisabledLine; fore = CBtnDisabledText; }
+            else if (_down) back = Primary ? CBtnPrimaryDown : CBtnDown;
+            else if (_hover) back = Primary ? CBtnPrimaryHover : CBtnHover;
+            Ui.Smooth(e.Graphics);
             Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(r, 6))
-            {
-                using (SolidBrush b = new SolidBrush(back)) e.Graphics.FillPath(b, path);
-                using (Pen pen = new Pen(line)) e.Graphics.DrawPath(pen, path);
-            }
+            Ui.Pill(e.Graphics, r, Ui.RadiusCard, back, line);
             // 图标 + 文字作为「一整组」水平居中（原固定 x=11 左对齐 → 实测 dx = -2.5 ~ -11px）
             Font gf = string.IsNullOrEmpty(Glyph) ? null : GlyphFont();
             Rectangle gInk = gf != null ? IconInk(Glyph, gf) : Rectangle.Empty;
@@ -2419,8 +2652,7 @@ internal static class Program
             if (gf != null)
             {
                 int gy = (Height - gInk.Height) / 2 - gInk.Y;
-                TextRenderer.DrawText(e.Graphics, Glyph, gf, new Point(cx - gInk.X, gy), fore,
-                    TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                Ui.Text(e.Graphics, Glyph, gf, cx - gInk.X, gy, fore);
                 cx += gInk.Width + gap;
             }
             if (!string.IsNullOrEmpty(Text))
@@ -2448,14 +2680,10 @@ internal static class Program
         {
             using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : BackColor))
                 e.Graphics.FillRectangle(pb, ClientRectangle);
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Ui.Smooth(e.Graphics);
             Rectangle box = new Rectangle(1, (Height - 15) / 2, 15, 15);
-            Color line = Checked ? CAccentLine : Color.FromArgb(0x4a, 0x50, 0x58);
-            using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(box, 3))
-            {
-                using (SolidBrush b = new SolidBrush(Checked ? CAccentLine : CField)) e.Graphics.FillPath(b, path);
-                using (Pen pen = new Pen(line)) e.Graphics.DrawPath(pen, path);
-            }
+            Color line = Checked ? CAccentLine : CCheckLine;
+            Ui.Pill(e.Graphics, box, Ui.RadiusCheck, Checked ? CAccentLine : CField, line);
             if (Checked)
             {
                 using (Pen mark = new Pen(Color.White, 2f))
@@ -2551,20 +2779,1289 @@ internal static class Program
         return t;
     }
 
+    private static int BadgeWidth(string text, Font font)
+    {
+        return TextAdvance(text, font) + Metrics.BadgePadX * 2;   // GDI 推进宽（与绘制同族），不用 GDI+ MeasureString
+    }
+
     private static int DrawBadge(Graphics g, string text, int x, int y, Font font, Color bg, Color line, Color fgColor)
     {
-        int w = TextAdvance(text, font) + 16;      // GDI 推进宽（与绘制同族），不用 GDI+ MeasureString
+        int w = BadgeWidth(text, font);
         int h = BadgeHeight;                        // 徽标高度唯一来源：时间行也用它
         Rectangle r = new Rectangle(x, y, w, h);
-        using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(r, (int)Math.Round(h / 2.0)))
-        {
-            using (SolidBrush b = new SolidBrush(bg)) g.FillPath(b, path);
-            using (Pen pen = new Pen(line)) g.DrawPath(pen, path);
-        }
+        Ui.Pill(g, r, (int)Math.Round(h / 2.0), bg, line);
         DrawInk(g, text, font, r, fgColor, 1);
         return w;
     }
 
+    private static readonly Regex LinkRegex = new Regex(@"https?://[^\s<>""'）】，。；]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // 只放行 http/https/mailto，避免 RichTextBox 里被识别成链接的其它协议触发任意程序
+    private static bool OpenExternal(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        string u = url.Trim();
+        if (!(u.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))) return false;
+        try
+        {
+            Process.Start(new ProcessStartInfo(u) { UseShellExecute = true });
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // ── 正文结构推断：不依赖服务端约定，从纯文本里认出「小节 / 键值 / 列表 / 列对齐表格」 ──
+    private static readonly Regex RxHeading = new Regex(@"^(#{1,6})\s+(.+?)\s*#*$", RegexOptions.Compiled);
+    private static readonly Regex RxSep = new Regex(@"^([-*_=])\1{2,}$", RegexOptions.Compiled);
+    private static readonly Regex RxBullet = new Regex(@"^(\s*)[-*+•]([ \t]+)(.*)$", RegexOptions.Compiled);
+    private static readonly Regex RxOrdered = new Regex(@"^(\s*)\d+[.)]([ \t]+)(.*)$", RegexOptions.Compiled);
+
+    private sealed class MdItem
+    {
+        public string Text = "";      // 整项文本（无标签时用）
+        public string Label = "";     // 「键：值」的键
+        public string Value = "";     // 「键：值」的值
+        public int Indent = 0;         // 缩进层级
+        public bool Cont = false;      // 续行（- 后面跟了很多空格，属于上一项的多行值）
+    }
+
+    private sealed class MdBlock
+    {
+        public string Kind = "";       // p / ul / ol / kv / table
+        public string Text = "";
+        public List<MdItem> Items = new List<MdItem>();
+        public List<string[]> Rows = new List<string[]>();
+    }
+
+    private sealed class MdSection
+    {
+        public string Title = "";
+        public List<MdBlock> Blocks = new List<MdBlock>();
+    }
+
+    private sealed class MdDoc
+    {
+        public List<MdSection> Sections = new List<MdSection>();
+        public bool Structured = false;
+    }
+
+    // 冒号切分「键：值」：键要像键（有中文、或是纯 ASCII 词），时间/URL 之类不能被误判
+    private static int KvSplit(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return -1;
+        int lim = Math.Min(s.Length, 21);
+        for (int i = 0; i < lim; i++)
+        {
+            char c = s[i];
+            if (c == '：' || c == ':')
+            {
+                if (i == 0) return -1;
+                string lab = s.Substring(0, i).Trim();
+                if (lab.Length == 0 || lab.Length > 20) return -1;
+                string rest = s.Substring(i + 1).Trim();
+                if (rest.Length == 0) return -1;
+                if (rest.StartsWith("//")) return -1;                       // https:// 里的冒号不是键值
+                if (lab.IndexOf('[') >= 0 || lab.IndexOf(']') >= 0 || lab.IndexOf('(') >= 0 || lab.IndexOf(')') >= 0) return -1;
+                if (lab.IndexOf('`') >= 0 || lab.IndexOf('*') >= 0 || lab.IndexOf('~') >= 0) return -1;
+                bool cjk = false;
+                bool asciiHead = lab.Length > 0 && ((lab[0] >= 'A' && lab[0] <= 'Z') || (lab[0] >= 'a' && lab[0] <= 'z'));
+                for (int k = 0; k < lab.Length; k++)
+                {
+                    char lc = lab[k];
+                    if (lc > 0x2E80) { cjk = true; break; }
+                    if (lc == '。' || lc == '，' || lc == ',' || lc == ';' || lc == '；') return -1;
+                }
+                if (cjk) return i;
+                if (asciiHead) return i;   // CPU / IPv4 / status 这类纯 ASCII 键
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    // 「a    b   c」这种用 2+ 空格分列的机器输出 → 表格行
+    private static string[] SplitCells(string line)
+    {
+        if (string.IsNullOrEmpty(line)) return null;
+        string[] parts = Regex.Split(line.Trim(), @"[ \t]{2,}");
+        if (parts.Length < 2) return null;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            parts[i] = parts[i].Trim();
+            if (parts[i].Length == 0) return null;
+        }
+        return parts;
+    }
+
+    private static MdDoc ParseDoc(string raw)
+    {
+        MdDoc doc = new MdDoc();
+        MdSection sec = new MdSection();
+        doc.Sections.Add(sec);
+        string[] lines = (raw == null ? "" : raw).Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        int i = 0;
+        while (i < lines.Length)
+        {
+            string line = lines[i].TrimEnd();
+            string t = line.Trim();
+            if (t.Length == 0) { i++; continue; }
+
+            if (RxSep.IsMatch(t))
+            {
+                if (sec.Blocks.Count > 0) { sec = new MdSection(); doc.Sections.Add(sec); }
+                doc.Structured = true;
+                i++; continue;
+            }
+
+            if (t.StartsWith("```"))
+            {
+                MdBlock cb = new MdBlock();
+                cb.Kind = "code";
+                StringBuilder csb = new StringBuilder();
+                i++;
+                while (i < lines.Length && !lines[i].Trim().StartsWith("```"))
+                {
+                    if (csb.Length > 0) csb.Append('\n');
+                    csb.Append(lines[i].TrimEnd());
+                    i++;
+                }
+                if (i < lines.Length) i++;
+                cb.Text = csb.ToString();
+                sec.Blocks.Add(cb);
+                doc.Structured = true;
+                continue;
+            }
+
+            if (t.StartsWith(">"))
+            {
+                MdBlock qb = new MdBlock();
+                qb.Kind = "quote";
+                StringBuilder qsb = new StringBuilder();
+                while (i < lines.Length)
+                {
+                    string qt = lines[i].Trim();
+                    if (!qt.StartsWith(">")) break;
+                    if (qsb.Length > 0) qsb.Append('\n');
+                    qsb.Append(qt.Substring(1).Trim());
+                    i++;
+                }
+                qb.Text = qsb.ToString();
+                sec.Blocks.Add(qb);
+                doc.Structured = true;
+                continue;
+            }
+
+            if (t.Length > 2 && t.StartsWith("|") && t.EndsWith("|"))
+            {
+                List<string[]> prows = new List<string[]>();
+                int j = i;
+                while (j < lines.Length)
+                {
+                    string pt = lines[j].Trim();
+                    if (!(pt.Length > 2 && pt.StartsWith("|") && pt.EndsWith("|"))) break;
+                    string inner = pt.Substring(1, pt.Length - 2);
+                    if (Regex.IsMatch(inner, @"^[\s:\-|]+$")) { j++; continue; }
+                    string[] cells = inner.Split('|');
+                    for (int c = 0; c < cells.Length; c++) cells[c] = cells[c].Trim();
+                    prows.Add(cells);
+                    j++;
+                }
+                if (prows.Count > 0)
+                {
+                    MdBlock tb = new MdBlock();
+                    tb.Kind = "table";
+                    tb.Rows = prows;
+                    sec.Blocks.Add(tb);
+                    doc.Structured = true;
+                    i = j;
+                    continue;
+                }
+            }
+
+            Match mh = RxHeading.Match(t);
+            if (mh.Success)
+            {
+                sec = new MdSection();
+                sec.Title = mh.Groups[2].Value.Trim();
+                doc.Sections.Add(sec);
+                doc.Structured = true;
+                i++; continue;
+            }
+
+            Match mb = RxBullet.Match(line);
+            Match mo = mb.Success ? null : RxOrdered.Match(line);
+            if (mb.Success || mo.Success)
+            {
+                MdBlock b = new MdBlock();
+                b.Kind = mb.Success ? "ul" : "ol";
+                while (i < lines.Length)
+                {
+                    string ln = lines[i].TrimEnd();
+                    Match mm = RxBullet.Match(ln);
+                    if (!mm.Success) mm = RxOrdered.Match(ln);
+                    if (!mm.Success) break;
+                    MdItem it = new MdItem();
+                    it.Text = mm.Groups[3].Value.Trim();
+                    it.Indent = Math.Min(3, mm.Groups[1].Value.Length / 2);
+                    it.Cont = mm.Groups[2].Value.Length >= 3;
+                    int ksp = it.Cont ? -1 : KvSplit(it.Text);
+                    if (ksp > 0)
+                    {
+                        it.Label = it.Text.Substring(0, ksp).Trim();
+                        it.Value = it.Text.Substring(ksp + 1).Trim();
+                    }
+                    else it.Value = it.Text;
+                    b.Items.Add(it);
+                    i++;
+                }
+                sec.Blocks.Add(b);
+                doc.Structured = true;
+                continue;
+            }
+
+            string[] c0 = SplitCells(t);
+            if (c0 != null && c0.Length >= 2)
+            {
+                int j = i + 1;
+                while (j < lines.Length)
+                {
+                    string[] cj = SplitCells(lines[j].Trim());
+                    if (cj == null || cj.Length != c0.Length) break;
+                    j++;
+                }
+                if (j - i >= 2)
+                {
+                    MdBlock tb = new MdBlock();
+                    tb.Kind = "table";
+                    for (int k = i; k < j; k++) tb.Rows.Add(SplitCells(lines[k].Trim()));
+                    sec.Blocks.Add(tb);
+                    doc.Structured = true;
+                    i = j;
+                    continue;
+                }
+            }
+
+            int kvp = KvSplit(t);
+            if (kvp > 0)
+            {
+                MdBlock kb = new MdBlock();
+                kb.Kind = "kv";
+                while (i < lines.Length)
+                {
+                    string kt = lines[i].Trim();
+                    int sp = KvSplit(kt);
+                    if (sp <= 0) break;
+                    MdItem it = new MdItem();
+                    it.Label = kt.Substring(0, sp).Trim();
+                    it.Value = kt.Substring(sp + 1).Trim();
+                    it.Text = it.Label + "：" + it.Value;
+                    kb.Items.Add(it);
+                    i++;
+                }
+                sec.Blocks.Add(kb);
+                doc.Structured = true;
+                continue;
+            }
+
+            MdBlock pb = new MdBlock();
+            pb.Kind = "p";
+            StringBuilder sb = new StringBuilder();
+            while (i < lines.Length)
+            {
+                string pt = lines[i].Trim();
+                if (pt.Length == 0) break;
+                if (RxSep.IsMatch(pt) || RxHeading.IsMatch(pt)) break;
+                if (pt.StartsWith("```") || pt.StartsWith(">")) break;
+                if (pt.Length > 2 && pt.StartsWith("|") && pt.EndsWith("|")) break;
+                if (RxBullet.IsMatch(lines[i]) || RxOrdered.IsMatch(lines[i])) break;
+                if (KvSplit(pt) > 0) break;
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(pt);
+                i++;
+            }
+            pb.Text = sb.ToString();
+            if (pb.Text.Length > 0) sec.Blocks.Add(pb);
+        }
+        List<MdSection> keep = new List<MdSection>();
+        for (int k = 0; k < doc.Sections.Count; k++)
+        {
+            MdSection s = doc.Sections[k];
+            // 空行只隔开块、不该割裂同一组键值：相邻的 kv 块合并，保证标签列对齐
+            List<MdBlock> merged = new List<MdBlock>();
+            for (int b = 0; b < s.Blocks.Count; b++)
+            {
+                MdBlock cur0 = s.Blocks[b];
+                if (cur0.Kind == "kv" && merged.Count > 0 && merged[merged.Count - 1].Kind == "kv")
+                {
+                    MdBlock prev0 = merged[merged.Count - 1];
+                    for (int it0 = 0; it0 < cur0.Items.Count; it0++) prev0.Items.Add(cur0.Items[it0]);
+                    continue;
+                }
+                merged.Add(cur0);
+            }
+            s.Blocks = merged;
+            if (s.Blocks.Count > 0 || s.Title.Length > 0) keep.Add(s);
+        }
+        doc.Sections = keep;
+        return doc;
+    }
+
+    // 链接在正文里只显示简短形式（去掉协议与 www、过长截断），点击仍用完整地址
+    private static string ShortenUrl(string u)
+    {
+        if (string.IsNullOrEmpty(u)) return "";
+        string s = u;
+        if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(8);
+        else if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(7);
+        if (s.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) s = s.Substring(4);
+        s = s.TrimEnd('/');
+        if (s.Length > 56) s = s.Substring(0, 55) + "…";
+        return s;
+    }
+
+    // 值里带状态词就上色（只影响显示，不改原文）
+    private static Color StatusColor(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return CText;
+        if (s.IndexOf("失败") >= 0 || s.IndexOf("异常") >= 0 || s.IndexOf("断开") >= 0 || s.IndexOf("错误") >= 0
+            || s.IndexOf("过期") >= 0 || s.IndexOf("离线") >= 0 || s.IndexOf("拒绝") >= 0) return CErr;
+        if (s.IndexOf("警告") >= 0 || s.IndexOf("过高") >= 0 || s.IndexOf("偏高") >= 0 || s.IndexOf("超时") >= 0
+            || s.IndexOf("重试") >= 0) return CWarn;
+        if (s.IndexOf("成功") >= 0 || s.IndexOf("正常") >= 0 || s.IndexOf("已连通") >= 0 || s.IndexOf("已恢复") >= 0) return COk;
+        return CText;
+    }
+
+    private sealed class TextRun
+    {
+        public string Text = "";
+        public Font Font;
+        public Color Color = CText;
+        public string Url;
+        public bool Underline = false;
+        public bool Strike = false;
+    }
+
+    private sealed class TextLine
+    {
+        public int X;
+        public int Y;
+        public int W;
+        public int H;
+        public List<TextRun> Runs = new List<TextRun>();
+    }
+
+    private static void AddRun(List<TextRun> runs, string text, Font f, Color c, string url, bool underline, bool strike)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        TextRun r = new TextRun();
+        r.Text = text; r.Font = f; r.Color = c; r.Url = url; r.Underline = underline; r.Strike = strike;
+        runs.Add(r);
+    }
+
+    private static bool IsWordChar(char c) { return char.IsLetterOrDigit(c) || c == '_'; }
+
+    private static bool IsPlainLabel(string s, int start, int end)
+    {
+        for (int k = start; k < end && k < s.Length; k++)
+        {
+            char c = s[k];
+            if (c == '"' || c == '\'' || c == '{' || c == '}') return false;
+        }
+        return true;
+    }
+
+    // 行内标记：**粗** / *斜* / ~~删~~ / `代码` / [文字](链接) / ![图](链接) / 裸链接
+    private static List<TextRun> ParseInline(string s, Font f, Color c, bool links)
+    {
+        List<TextRun> runs = new List<TextRun>();
+        if (string.IsNullOrEmpty(s)) return runs;
+        StringBuilder lit = new StringBuilder();
+        int i = 0;
+        while (i < s.Length)
+        {
+            char ch = s[i];
+            if (ch == '\\' && i + 1 < s.Length) { lit.Append(s[i + 1]); i += 2; continue; }
+            if (ch == '`')
+            {
+                int end = s.IndexOf('`', i + 1);
+                if (end > i + 1)
+                {
+                    AddRun(runs, lit.ToString(), f, c, null, false, false); lit.Length = 0;
+                    AddRun(runs, s.Substring(i + 1, end - i - 1), FCode, CTextStrong, null, false, false);
+                    i = end + 1; continue;
+                }
+            }
+            if (ch == '!' && i + 1 < s.Length && s[i + 1] == '[')
+            {
+                int close = s.IndexOf(']', i + 2);
+                if (close > 0 && close + 1 < s.Length && s[close + 1] == '(')
+                {
+                    int rp = s.IndexOf(')', close + 2);
+                    if (rp > close)
+                    {
+                        AddRun(runs, lit.ToString(), f, c, null, false, false); lit.Length = 0;
+                        string alt = s.Substring(i + 2, close - i - 2).Trim();
+                        string u = s.Substring(close + 2, rp - close - 2).Trim();
+                        AddRun(runs, "【图片】" + (alt.Length > 0 ? alt : ShortenUrl(u)), f, CLinkText, links ? u : null, true, false);
+                        i = rp + 1; continue;
+                    }
+                }
+            }
+            if (ch == '[')
+            {
+                int close = s.IndexOf(']', i + 1);
+                if (close > 0 && close + 1 < s.Length && s[close + 1] == '(' && IsPlainLabel(s, i + 1, close))
+                {
+                    int rp = s.IndexOf(')', close + 2);
+                    if (rp > close)
+                    {
+                        AddRun(runs, lit.ToString(), f, c, null, false, false); lit.Length = 0;
+                        string label = s.Substring(i + 1, close - i - 1).Trim();
+                        string u = s.Substring(close + 2, rp - close - 2).Trim();
+                        AddRun(runs, label.Length > 0 ? label : ShortenUrl(u), f, CLinkText, links ? u : null, true, false);
+                        i = rp + 1; continue;
+                    }
+                }
+            }
+            if (ch == '~' && i + 1 < s.Length && s[i + 1] == '~')
+            {
+                int close = s.IndexOf("~~", i + 2, StringComparison.Ordinal);
+                if (close > i + 2)
+                {
+                    AddRun(runs, lit.ToString(), f, c, null, false, false); lit.Length = 0;
+                    AddRun(runs, s.Substring(i + 2, close - i - 2), f, c, null, false, true);
+                    i = close + 2; continue;
+                }
+            }
+            if (ch == '*' || ch == '_')
+            {
+                bool prevWord = i > 0 && IsWordChar(s[i - 1]);
+                bool dbl = (i + 1 < s.Length && s[i + 1] == ch);
+                string delim = dbl ? new string(ch, 2) : ch.ToString();
+                int start = i + delim.Length;
+                if (!prevWord && start < s.Length && !char.IsWhiteSpace(s[start]))
+                {
+                    int close = s.IndexOf(delim, start, StringComparison.Ordinal);
+                    bool nextWord = close > start && close + delim.Length < s.Length && IsWordChar(s[close + delim.Length]);
+                    if (close > start && !nextWord)
+                    {
+                        AddRun(runs, lit.ToString(), f, c, null, false, false); lit.Length = 0;
+                        AddRun(runs, s.Substring(start, close - start), dbl ? FBaseBold : FBaseItalic, c, null, false, false);
+                        i = close + delim.Length; continue;
+                    }
+                }
+            }
+            if (links && (ch == 'h' || ch == 'H'))
+            {
+                Match mu = LinkRegex.Match(s, i);
+                if (mu.Success && mu.Index == i)
+                {
+                    AddRun(runs, lit.ToString(), f, c, null, false, false); lit.Length = 0;
+                    AddRun(runs, ShortenUrl(mu.Value), f, CLinkText, mu.Value, true, false);
+                    i += mu.Length; continue;
+                }
+            }
+            lit.Append(ch);
+            i++;
+        }
+        AddRun(runs, lit.ToString(), f, c, null, false, false);
+        return runs;
+    }
+
+    // 断行单位：ASCII 按词、CJK 按字、空格单独成段
+    private static List<string> SplitPieces(string s)
+    {
+        List<string> outp = new List<string>();
+        int i = 0;
+        int n = s.Length;
+        while (i < n)
+        {
+            char ch = s[i];
+            if (ch == ' ')
+            {
+                int j = i;
+                while (j < n && s[j] == ' ') j++;
+                outp.Add(s.Substring(i, j - i));
+                i = j;
+                continue;
+            }
+            if (ch > (char)0x2E80) { outp.Add(s.Substring(i, 1)); i++; continue; }
+            int k = i;
+            while (k < n && s[k] != ' ' && s[k] <= (char)0x2E80) k++;
+            outp.Add(s.Substring(i, k - i));
+            i = k;
+        }
+        return outp;
+    }
+
+    // 结构化正文视图：自绘小节卡片，自己滚动（与看板共用胶囊滚条）
+    private sealed class CardBody : Control
+    {
+        private MdDoc _doc;
+        private int _scroll;
+        private int _contentH;
+        private readonly List<TextLine> _lines = new List<TextLine>();
+        private readonly List<Rectangle> _cards = new List<Rectangle>();
+        private readonly List<Rectangle> _rules = new List<Rectangle>();
+        private readonly List<Rectangle> _linkRects = new List<Rectangle>();
+        private readonly List<string> _linkUrls = new List<string>();
+        private readonly List<Rectangle> _bars = new List<Rectangle>();
+        private readonly List<double> _barRatios = new List<double>();
+        private readonly List<Color> _barColors = new List<Color>();
+        private readonly List<Rectangle> _dots = new List<Rectangle>();
+        private readonly List<Color> _dotColors = new List<Color>();
+        private readonly List<Rectangle> _codeBgs = new List<Rectangle>();
+        private readonly List<Rectangle> _vlines = new List<Rectangle>();
+
+        public event EventHandler Scrolled;
+
+        public CardBody()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = CCard;
+        }
+
+        public int ContentHeight { get { return _contentH; } }
+
+        public int ViewHeight { get { return Math.Max(1, ClientSize.Height); } }
+
+        public int Scroll
+        {
+            get { return _scroll; }
+            set
+            {
+                int max = Math.Max(0, _contentH - ClientSize.Height);
+                int v = value < 0 ? 0 : (value > max ? max : value);
+                if (v != _scroll) { _scroll = v; Invalidate(); }
+            }
+        }
+
+        public void SetDoc(MdDoc doc)
+        {
+            _doc = doc;
+            _scroll = 0;
+            Invalidate();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            Scroll = _scroll - Math.Sign(e.Delta) * 72;
+            if (Scrolled != null) Scrolled(this, EventArgs.Empty);
+        }
+
+        private int HitLink(Point pt)
+        {
+            for (int i = 0; i < _linkRects.Count; i++)
+            {
+                Rectangle rr = _linkRects[i];
+                rr.Offset(0, -_scroll);
+                if (rr.Contains(pt)) return i;
+            }
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Cursor want = HitLink(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+            if (Cursor != want) Cursor = want;
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            Cursor = Cursors.Default;
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int idx = HitLink(e.Location);
+            if (idx >= 0 && idx < _linkUrls.Count) OpenExternal(_linkUrls[idx]);
+        }
+
+        private static int LineH(Font f) { return Ui.Height(f); }
+
+        private static int FitPrefix(string s, Font f, int width)
+        {
+            int lo = 0, hi = s.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) / 2;
+                if (TextAdvance(s.Substring(0, mid), f) <= width) lo = mid;
+                else hi = mid - 1;
+            }
+            return lo;
+        }
+
+        private static string FitText(string s, Font f, int w)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (TextAdvance(s, f) <= w) return s;
+            int n = FitPrefix(s, f, Math.Max(0, w - TextAdvance("…", f)));
+            if (n <= 0) n = 1;
+            return s.Substring(0, n) + "…";
+        }
+
+        private void AddLine(int y, int x, int w, string text, Font f, Color c)
+        {
+            TextLine tl = new TextLine();
+            tl.X = x; tl.Y = y; tl.W = w; tl.H = LineH(f);
+            AddRun(tl.Runs, text, f, c, null, false, false);
+            _lines.Add(tl);
+        }
+
+        // 同一行内相邻同一样式片段必须合并再绘制：逐片段 DrawText 会丢失字距，出现稀疏空格
+        private static void AppendPiece(List<TextRun> cur, string text, TextRun proto)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            if (cur.Count > 0)
+            {
+                TextRun last = cur[cur.Count - 1];
+                if (last.Font == proto.Font && last.Color == proto.Color && string.Equals(last.Url, proto.Url)
+                    && last.Underline == proto.Underline && last.Strike == proto.Strike)
+                {
+                    last.Text = last.Text + text;
+                    return;
+                }
+            }
+            TextRun nr = new TextRun();
+            nr.Text = text; nr.Font = proto.Font; nr.Color = proto.Color; nr.Url = proto.Url;
+            nr.Underline = proto.Underline; nr.Strike = proto.Strike;
+            cur.Add(nr);
+        }
+
+        // 断行禁则：行首不放这些收尾标点，行尾不放开括号
+        private static bool IsClosingPunct(char c)
+        {
+            return "，。、；：！？）】》」』,.;:!?)]}%".IndexOf(c) >= 0;
+        }
+
+        private static bool IsOpeningPunct(char c)
+        {
+            return "（【《「『([{".IndexOf(c) >= 0;
+        }
+
+        private static bool EndsWithOpenPunct(List<TextRun> cur)
+        {
+            if (cur.Count == 0) return false;
+            string t = cur[cur.Count - 1].Text;
+            if (t.Length == 0) return false;
+            return IsOpeningPunct(t[t.Length - 1]);
+        }
+
+        private void AddLabelLine(int y, int x, int w, string text, Font f, Color c)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            TextLine tl = new TextLine();
+            tl.X = x; tl.Y = y; tl.W = Math.Max(8, w); tl.H = LineH(f);
+            if (TextAdvance(text, f) > w) text = FitText(text, f, w);
+            List<TextRun> runs = ParseInline(text, f, c, false);
+            for (int i = 0; i < runs.Count; i++) AppendPiece(tl.Runs, runs[i].Text, runs[i]);
+            _lines.Add(tl);
+        }
+
+        private int AddText(int y, int x, int width, string raw, Font f, Color c, bool links)
+        {
+            if (width <= 8) width = 8;
+            List<TextRun> runs = ParseInline(raw, f, c, links);
+            List<TextRun> cur = new List<TextRun>();
+            int h = LineH(f);
+            int guard = 0;
+            for (int ri = 0; ri < runs.Count; ri++)
+            {
+                TextRun run = runs[ri];
+                if (run.Text.IndexOf('\n') >= 0)
+                {
+                    string[] sub = run.Text.Split('\n');
+                    for (int s2 = 0; s2 < sub.Length; s2++)
+                    {
+                        if (s2 > 0)
+                        {
+                            flushLine(cur, y, x, h);
+                            y += h + Metrics.LineGap;
+                        }
+                        AppendPiece(cur, sub[s2], run);
+                    }
+                    continue;
+                }
+                List<string> pieces = SplitPieces(run.Text);
+                for (int pi = 0; pi < pieces.Count; pi++)
+                {
+                    string piece = pieces[pi];
+                    List<string> chunks = new List<string>();
+                    if (TextAdvance(piece, run.Font) > width && piece.Length > 1)
+                    {
+                        string rest0 = piece;
+                        while (rest0.Length > 0)
+                        {
+                            int cut = FitPrefix(rest0, run.Font, width);
+                            if (cut <= 0) cut = 1;
+                            chunks.Add(rest0.Substring(0, cut));
+                            rest0 = rest0.Substring(cut);
+                        }
+                    }
+                    else chunks.Add(piece);
+                    for (int ci = 0; ci < chunks.Count; ci++)
+                    {
+                        string ch2 = chunks[ci];
+                        // 行宽必须按「整行」量：TextRenderer 量单个汉字会多出约 8px 的调用开销，
+                        // 逐字累加会把可用宽度压到六成（实测 595px 的行在 360px 处就折行）。
+                        bool canBreak = cur.Count > 0 && ch2.Trim().Length > 0
+                            && MeasureRuns(cur, ch2, run.Font) > width
+                            && !IsClosingPunct(ch2[0]) && !EndsWithOpenPunct(cur);
+                        if (canBreak)
+                        {
+                            flushLine(cur, y, x, h);
+                            y += h + Metrics.LineGap;
+                        }
+                        AppendPiece(cur, ch2, run);
+                        if (++guard > 40000) break;
+                    }
+                }
+            }
+            if (cur.Count > 0)
+            {
+                flushLine(cur, y, x, h);
+                y += h + Metrics.LineGap;
+            }
+            return y;
+        }
+        private void flushLine(List<TextRun> cur, int y, int x, int h)
+        {
+            if (cur.Count == 0) return;
+            TextLine tl = new TextLine();
+            tl.X = x; tl.Y = y; tl.H = h; tl.W = Math.Max(1, MeasureRuns(cur, null, null));
+            tl.Runs.AddRange(cur);
+            _lines.Add(tl);
+            cur.Clear();
+        }
+        // 行宽 = 同字体连续片段合并后整段量。逐字调 MeasureText 会把每调一次的单字开销都算进去，
+        // 汉字单字量出来比真实推进宽约 8px（实测 20px vs 12.3px），累加会让折行提前三到四成。
+        private static int MeasureRuns(List<TextRun> runs, string extra, Font extraFont)
+        {
+            int total = 0;
+            Font curF = null;
+            string curT = "";
+            for (int i = 0; i < runs.Count; i++)
+            {
+                TextRun tr = runs[i];
+                if (tr.Text == null || tr.Text.Length == 0) continue;
+                if (curF != null && !object.ReferenceEquals(tr.Font, curF)) { total += TextAdvance(curT, curF); curT = ""; }
+                curF = tr.Font; curT += tr.Text;
+            }
+            if (extra != null && extra.Length > 0)
+            {
+                if (curF != null && !object.ReferenceEquals(extraFont, curF)) { total += TextAdvance(curT, curF); curT = ""; }
+                curF = extraFont; curT += extra;
+            }
+            if (curF != null && curT.Length > 0) total += TextAdvance(curT, curF);
+            return total;
+        }
+
+        // 百分比 / 温度 → 画成进度条；阈值决定颜色（越接近上限越危险）
+        private static bool TryMetric(string value, out string name, out double ratio, out string num, out Color col)
+        {
+            name = ""; ratio = 0; num = ""; col = CText;
+            if (string.IsNullOrEmpty(value)) return false;
+            Match mp = Regex.Match(value, @"(\d+(?:\.\d+)?)\s*%");
+            if (mp.Success)
+            {
+                double v = double.Parse(mp.Groups[1].Value, CultureInfo.InvariantCulture);
+                ratio = Math.Max(0, Math.Min(1, v / 100.0));
+                num = mp.Groups[1].Value + "%";
+                name = value.Substring(0, mp.Index).Trim().TrimEnd(':', '：').Trim();
+                col = v >= 85 ? CErr : (v >= 65 ? CWarn : CAccent);
+                return true;
+            }
+            Match mt = Regex.Match(value, @"(\d+(?:\.\d+)?)\s*(?:℃|°C)");
+            if (mt.Success)
+            {
+                double t = double.Parse(mt.Groups[1].Value, CultureInfo.InvariantCulture);
+                ratio = Math.Max(0, Math.Min(1, t / 100.0));
+                num = mt.Groups[1].Value + "℃";
+                name = value.Substring(0, mt.Index).Trim().TrimEnd(':', '：').Trim();
+                col = t >= 75 ? CErr : (t >= 60 ? CWarn : CAccent);
+                return true;
+            }
+            return false;
+        }
+
+        // 键值网格：百分比/温度画成条；「父标签 + 续行子项」收成一组（如 空间使用 → 各分区）
+        private int LayoutGrid(List<MdItem> items, int cy, int innerW, int x0)
+        {
+            int n = items.Count;
+            bool[] isMetric = new bool[n];
+            string[] mname = new string[n];
+            double[] mratio = new double[n];
+            string[] mnum = new string[n];
+            Color[] mcol = new Color[n];
+            for (int i = 0; i < n; i++)
+            {
+                string v0 = items[i].Value.Length > 0 ? items[i].Value : items[i].Text;
+                string nm; double rr; string nn; Color cc;
+                if (TryMetric(v0, out nm, out rr, out nn, out cc))
+                {
+                    isMetric[i] = true; mname[i] = nm; mratio[i] = rr; mnum[i] = nn; mcol[i] = cc;
+                }
+            }
+            bool[] groupHead = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (!isMetric[i] || items[i].Label.Length == 0 || mname[i].Length == 0) continue;
+                if (i + 1 < n && items[i + 1].Cont && isMetric[i + 1] && items[i + 1].Label.Length == 0) groupHead[i] = true;
+            }
+            string[] labs = new string[n];
+            bool[] subRow = new bool[n];
+            bool gm = false;
+            for (int i = 0; i < n; i++)
+            {
+                MdItem it = items[i];
+                string v1 = it.Value.Length > 0 ? it.Value : it.Text;
+                if (groupHead[i]) { labs[i] = mname[i]; gm = true; subRow[i] = true; }
+                else if (gm && it.Cont) { labs[i] = isMetric[i] ? mname[i] : v1; subRow[i] = true; }
+                else
+                {
+                    gm = false;
+                    labs[i] = it.Label;
+                    if (isMetric[i] && mname[i].Length > 0)
+                        labs[i] = labs[i].Length > 0 ? labs[i] + " " + mname[i] : mname[i];
+                }
+            }
+            int labelW = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (labs[i].Length == 0) continue;
+                // 缩进的子行要多留 12px，否则量出来的列宽会被缩进吃掉，子标签被截成省略号
+                int w0 = TextAdvance(labs[i], FBase) + (subRow[i] ? 12 : 0);
+                if (w0 > labelW) labelW = w0;
+            }
+            int cap = (int)(innerW * Metrics.KvLabelCap);
+            if (labelW > cap) labelW = cap;
+            labelW += 10;
+            int vx = x0 + labelW;
+            int vw = Math.Max(60, innerW - labelW);
+            int lineH = LineH(FBase);
+            gm = false;
+            for (int i = 0; i < n; i++)
+            {
+                MdItem it = items[i];
+                string value = it.Value.Length > 0 ? it.Value : it.Text;
+                bool sub = false;
+                if (groupHead[i])
+                {
+                    AddLine(cy, x0, Math.Max(40, innerW), it.Label, FBase, CMuted);
+                    cy += lineH + 2;
+                    sub = true;
+                    gm = true;
+                }
+                else if (gm && it.Cont) sub = true;
+                else gm = false;
+                int ind = sub ? 12 : 0;
+                if (isMetric[i])
+                {
+                    if (labs[i].Length > 0) AddLabelLine(cy, x0 + ind, Math.Max(16, labelW - ind - 6), labs[i], FBase, sub ? CDim : CMuted);
+                    int numW = TextAdvance(mnum[i], FBase);
+                    int numX = x0 + innerW - numW;
+                    int barW = numX - 12 - vx;
+                    if (barW >= 44)
+                    {
+                        _bars.Add(new Rectangle(vx, cy + (lineH - 6) / 2, barW, 6));
+                        _barRatios.Add(mratio[i]);
+                        _barColors.Add(mcol[i]);
+                    }
+                    AddLine(cy, numX, numW + 2, mnum[i], FBase, mcol[i]);
+                    cy += lineH + 2;
+                    continue;
+                }
+                Color scol = StatusColor(value);
+                if (!sub && it.Label.Length > 0 && scol != CText)
+                {
+                    AddLabelLine(cy, x0, Math.Max(16, labelW - 6), it.Label, FBase, CMuted);
+                    _dots.Add(new Rectangle(vx, cy + (lineH - 6) / 2, 6, 6));
+                    _dotColors.Add(scol);
+                    cy = AddText(cy, vx + 12, Math.Max(40, vw - 12), value, FBase, scol, true);
+                    cy += 1;
+                    continue;
+                }
+                if (labs[i].Length > 0) AddLabelLine(cy, x0 + ind, Math.Max(16, labelW - ind - 6), labs[i], FBase, sub ? CDim : CMuted);
+                cy = AddText(cy, vx, vw, value, FBase, CText, true);
+                cy += 1;
+            }
+            return cy + 2;
+        }
+        private int LayoutTable(MdBlock b, int cy, int innerW, int x0)
+        {
+            int cols = 0;
+            for (int i = 0; i < b.Rows.Count; i++) if (b.Rows[i].Length > cols) cols = b.Rows[i].Length;
+            if (cols == 0) return cy;
+            int[] cw = new int[cols];
+            for (int c = 0; c < cols; c++)
+            {
+                int wmax = 24;
+                for (int r = 0; r < b.Rows.Count; r++)
+                {
+                    if (c >= b.Rows[r].Length) continue;
+                    Font f = r == 0 ? FCardTitle : FSmall;
+                    int w = TextAdvance(b.Rows[r][c], f);
+                    if (w > wmax) wmax = w;
+                }
+                if (wmax > Metrics.TableColCap) wmax = Metrics.TableColCap;
+                cw[c] = wmax + 14;
+            }
+            int total = 0;
+            for (int c = 0; c < cols; c++) total += cw[c];
+            if (total > innerW)
+            {
+                double k = (double)innerW / total;
+                for (int c = 0; c < cols; c++) cw[c] = Math.Max(Metrics.TableColMin, (int)(cw[c] * k));
+            }
+            for (int r = 0; r < b.Rows.Count; r++)
+            {
+                bool head = r == 0;
+                Font f = head ? FCardTitle : FSmall;
+                int x = x0;
+                for (int c = 0; c < cols; c++)
+                {
+                    string cell = c < b.Rows[r].Length ? b.Rows[r][c] : "";
+                    AddLine(cy, x, Math.Max(20, cw[c] - 6), FitText(cell, f, Math.Max(20, cw[c] - 12)), f, head ? CTextStrong : CText);
+                    x += cw[c];
+                }
+                if (head) _rules.Add(new Rectangle(x0, cy + LineH(FCardTitle) + 3, innerW, 1));
+                cy += LineH(f) + 6;
+            }
+            return cy + 6;
+        }
+
+        private int LayoutBlock(MdBlock b, int cy, int innerW, int x0)
+        {
+            if (b.Kind == "p")
+            {
+                string[] paras = b.Text.Split('\n');
+                for (int i = 0; i < paras.Length; i++)
+                {
+                    if (paras[i].Length == 0) { cy += Metrics.CardParaGap; continue; }
+                    cy = AddText(cy, x0, innerW, paras[i], FBase, CText, true);
+                }
+                return cy + 2;
+            }
+            if (b.Kind == "code")
+            {
+                string[] cl = (b.Text ?? "").Split('\n');
+                int ch = Metrics.CodeLineH;
+                int h = cl.Length * ch + Metrics.CodePadY * 2;
+                _codeBgs.Add(new Rectangle(x0, cy, innerW, h));
+                int ty = cy + Metrics.CodePadY;
+                for (int k = 0; k < cl.Length; k++)
+                {
+                    AddLine(ty, x0 + Metrics.CodePadX, Math.Max(40, innerW - Metrics.CodePadX - 8), cl[k], FCode, CTextStrong);
+                    ty += ch;
+                }
+                return cy + h + 6;
+            }
+            if (b.Kind == "quote")
+            {
+                int y0 = cy;
+                int y1 = AddText(cy, x0 + Metrics.QuoteIndent, Math.Max(40, innerW - Metrics.QuoteIndent), b.Text, FBaseItalic, CMuted, true);
+                _vlines.Add(new Rectangle(x0 + 2, y0, 2, Math.Max(10, y1 - y0 - 3)));
+                return y1 + 2;
+            }
+            if (b.Kind == "kv") return LayoutGrid(b.Items, cy, innerW, x0);
+            if (b.Kind == "table") return LayoutTable(b, cy, innerW, x0);
+            if (b.Kind == "ul" || b.Kind == "ol")
+            {
+                int pairCount = 0;
+                for (int i = 0; i < b.Items.Count; i++) if (b.Items[i].Label.Length > 0) pairCount++;
+                if (pairCount > 0 && (pairCount == b.Items.Count || pairCount * 2 >= b.Items.Count)) return LayoutGrid(b.Items, cy, innerW, x0);
+                int idx = 0;
+                for (int i = 0; i < b.Items.Count; i++)
+                {
+                    MdItem it = b.Items[i];
+                    int ind = x0 + it.Indent * Metrics.ListIndent;
+                    string marker = b.Kind == "ol" ? ((idx + 1).ToString(CultureInfo.InvariantCulture) + ".") : "\u2022";
+                    if (b.Kind == "ol") idx++;
+                    AddLine(cy, ind, Metrics.ListIndent, marker, FBase, CDim);
+                    cy = AddText(cy, ind + Metrics.ListIndent, Math.Max(40, innerW - (ind - x0) - Metrics.ListIndent), it.Text, FBase, CText, true);
+                    cy += 1;
+                }
+                return cy + 4;
+            }
+            return cy;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            using (SolidBrush pb = new SolidBrush(BackColor)) e.Graphics.FillRectangle(pb, ClientRectangle);
+            _lines.Clear(); _cards.Clear(); _rules.Clear(); _linkRects.Clear(); _linkUrls.Clear();
+            _bars.Clear(); _barRatios.Clear(); _barColors.Clear(); _dots.Clear(); _dotColors.Clear();
+            _codeBgs.Clear(); _vlines.Clear();
+            _contentH = 0;
+            if (_doc != null && _doc.Sections.Count > 0)
+            {
+                int cardPad = Metrics.CardPad;
+                int x0 = cardPad;
+                int innerW = Math.Max(140, Width - cardPad * 2 - 2);
+                int y = 0;
+                for (int si = 0; si < _doc.Sections.Count; si++)
+                {
+                    MdSection sec = _doc.Sections[si];
+                    int cardTop = y;
+                    int cy = cardTop + cardPad;
+                    if (!string.IsNullOrEmpty(sec.Title))
+                    {
+                        int hs = KvSplit(sec.Title);
+                        if (hs > 0)
+                        {
+                            string lab = sec.Title.Substring(0, hs).Trim();
+                            string val = sec.Title.Substring(hs + 1).Trim();
+                            int lw = Math.Min(TextAdvance(lab, FCardTitle) + 10, (int)(innerW * 0.5));
+                            AddLabelLine(cy, x0, Math.Max(20, lw - 8), lab, FCardTitle, CMuted);
+                            cy = AddText(cy, x0 + lw, Math.Max(60, innerW - lw), val, FCardTitle, CTextStrong, true);
+                            cy += 2;
+                        }
+                        else
+                        {
+                            cy = AddText(cy, x0, innerW, sec.Title, FCardTitle, CTextStrong, true);
+                            cy += 4;
+                        }
+                    }
+                    for (int bi = 0; bi < sec.Blocks.Count; bi++) cy = LayoutBlock(sec.Blocks[bi], cy, innerW, x0);
+                    int cardH = cy - cardTop + cardPad - Metrics.CardBottomExtra;
+                    if (cardH < 34) cardH = 34;
+                    _cards.Add(new Rectangle(0, cardTop, Math.Max(40, Width - 1), cardH));
+                    y = cardTop + cardH + 8;
+                }
+                _contentH = y + 2;
+            }
+            int maxScroll = Math.Max(0, _contentH - ClientSize.Height);
+            if (_scroll > maxScroll) _scroll = maxScroll;
+
+            Ui.Smooth(e.Graphics);
+            for (int i = 0; i < _cards.Count; i++)
+            {
+                Rectangle rr = _cards[i];
+                rr.Offset(0, -_scroll);
+                if (rr.Bottom < 0 || rr.Top > Height) continue;
+                Ui.Surface(e.Graphics, rr, Ui.RadiusCard, Ui.SurfaceKind.Inset);
+            }
+            for (int i = 0; i < _codeBgs.Count; i++)
+            {
+                Rectangle cb = _codeBgs[i];
+                cb.Offset(0, -_scroll);
+                if (cb.Bottom < 0 || cb.Top > Height) continue;
+                using (System.Drawing.Drawing2D.GraphicsPath cp = RoundRect(cb, Ui.RadiusSmall))
+                using (SolidBrush cbb = new SolidBrush(CCodeBg)) e.Graphics.FillPath(cbb, cp);
+            }
+            for (int i = 0; i < _vlines.Count; i++)
+            {
+                Rectangle vb = _vlines[i];
+                vb.Offset(0, -_scroll);
+                if (vb.Bottom < 0 || vb.Top > Height) continue;
+                using (SolidBrush vbb = new SolidBrush(CCard2Line)) e.Graphics.FillRectangle(vbb, vb);
+            }
+            for (int i = 0; i < _bars.Count; i++)
+            {
+                Rectangle br = _bars[i];
+                br.Offset(0, -_scroll);
+                if (br.Bottom < 0 || br.Top > Height) continue;
+                using (System.Drawing.Drawing2D.GraphicsPath tp = RoundRect(br, Ui.RadiusBar))
+                using (SolidBrush tb = new SolidBrush(CCard2Line)) e.Graphics.FillPath(tb, tp);
+                int fillW = (int)Math.Round(br.Width * _barRatios[i]);
+                if (fillW >= 2)
+                {
+                    Rectangle fr = new Rectangle(br.X, br.Y, fillW, br.Height);
+                    using (System.Drawing.Drawing2D.GraphicsPath fp = RoundRect(fr, Ui.RadiusBar))
+                    using (SolidBrush fb = new SolidBrush(_barColors[i])) e.Graphics.FillPath(fb, fp);
+                }
+            }
+            for (int i = 0; i < _dots.Count; i++)
+            {
+                Rectangle dr = _dots[i];
+                dr.Offset(0, -_scroll);
+                if (dr.Bottom < 0 || dr.Top > Height) continue;
+                using (SolidBrush db = new SolidBrush(_dotColors[i])) e.Graphics.FillEllipse(db, dr);
+            }
+            for (int i = 0; i < _rules.Count; i++)
+            {
+                Rectangle rr = _rules[i];
+                rr.Offset(0, -_scroll);
+                if (rr.Bottom < 0 || rr.Top > Height) continue;
+                using (Pen pen = new Pen(CCard2Line)) e.Graphics.DrawLine(pen, rr.Left, rr.Top, rr.Right, rr.Top);
+            }
+            for (int i = 0; i < _lines.Count; i++) DrawLine(e.Graphics, _lines[i]);
+        }
+
+        private void DrawLine(Graphics g, TextLine ln)
+        {
+            int y = ln.Y - _scroll;
+            if (y + ln.H < 0 || y > Height) return;
+            int x = ln.X;
+            for (int i = 0; i < ln.Runs.Count; i++)
+            {
+                TextRun run = ln.Runs[i];
+                string txt = run.Text;
+                if (txt.Length == 0) continue;
+                Ui.Text(g, txt, run.Font, x, y, run.Color, TextFormatFlags.SingleLine);
+                int w = TextAdvance(txt, run.Font);
+                if (run.Underline)
+                {
+                    using (Pen up = new Pen(run.Color)) g.DrawLine(up, x, y + ln.H - 2, x + w, y + ln.H - 2);
+                }
+                if (run.Strike)
+                {
+                    using (Pen sp = new Pen(run.Color)) g.DrawLine(sp, x, y + ln.H / 2, x + w, y + ln.H / 2);
+                }
+                if (run.Url != null && run.Url.Length > 0)
+                {
+                    _linkRects.Add(new Rectangle(x, ln.Y, Math.Max(4, w), ln.H));
+                    _linkUrls.Add(run.Url);
+                }
+                x += w;
+            }
+        }
+    }
+
+    // 卡片 / 原文 切换（两段式胶囊）
+    private sealed class SegToggle : Control
+    {
+        public string LeftText = "卡片";
+        public string RightText = "原文";
+        public int Index = 0;
+        public event EventHandler Changed;
+
+        public SegToggle()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int want = e.X < Width / 2 ? 0 : 1;
+            if (want == Index) return;
+            Index = want;
+            Invalidate();
+            if (Changed != null) Changed(this, EventArgs.Empty);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : CCard)) e.Graphics.FillRectangle(pb, ClientRectangle);
+            Ui.Smooth(e.Graphics);
+            Rectangle all = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (System.Drawing.Drawing2D.GraphicsPath p0 = RoundRect(all, Ui.RadiusCard))
+            {
+                using (SolidBrush bb = new SolidBrush(CField)) e.Graphics.FillPath(bb, p0);
+                using (Pen pp = new Pen(CBorder)) e.Graphics.DrawPath(pp, p0);
+            }
+            int half = Width / 2;
+            Rectangle sel = Index == 0 ? new Rectangle(1, 1, half - 1, Height - 3) : new Rectangle(half, 1, Width - half - 2, Height - 3);
+            using (System.Drawing.Drawing2D.GraphicsPath p1 = RoundRect(sel, Ui.RadiusKnob))
+            using (SolidBrush sb = new SolidBrush(CChipSelBg)) e.Graphics.FillPath(sb, p1);
+            DrawInk(e.Graphics, LeftText, FSmall, new Rectangle(0, 0, half, Height), Index == 0 ? CChipSelText : CMuted, 1);
+            DrawInk(e.Graphics, RightText, FSmall, new Rectangle(half, 0, Width - half, Height), Index == 1 ? CChipSelText : CMuted, 1);
+        }
+    }
+    // 解析体检：把库里每条正文跑一遍结构推断并输出统计（--mdreport，供回归与验收取证用）
+    private static void RunMdReport()
+    {
+        List<Notice> all = LoadStore(5000);
+        StringBuilder rep = new StringBuilder();
+        StringBuilder det = new StringBuilder();
+        int secTotal = 0, secMax = 0, zero = 0, residueMsgs = 0;
+        int msgGrid = 0, msgTable = 0, msgList = 0, msgPara = 0;
+        Dictionary<string, int> kinds = new Dictionary<string, int>();
+        for (int i = 0; i < all.Count; i++)
+        {
+            Notice n = all[i];
+            string body = DisplayText(n.Body);
+            MdDoc doc = ParseDoc(body);
+            secTotal += doc.Sections.Count;
+            if (doc.Sections.Count == 0) zero++;
+            if (doc.Sections.Count > secMax) secMax = doc.Sections.Count;
+            bool hasGrid = false, hasTable = false, hasList = false, hasPara = false;
+            StringBuilder plain = new StringBuilder();
+            for (int s = 0; s < doc.Sections.Count; s++)
+            {
+                MdSection sec = doc.Sections[s];
+                plain.Append(sec.Title);
+                plain.Append('\n');
+                for (int b = 0; b < sec.Blocks.Count; b++)
+                {
+                    MdBlock blk = sec.Blocks[b];
+                    string k = blk.Kind;
+                    kinds[k] = (kinds.ContainsKey(k) ? kinds[k] : 0) + 1;
+                    if (k == "kv") hasGrid = true;
+                    if (k == "table") hasTable = true;
+                    if (k == "ul" || k == "ol") hasList = true;
+                    if (k == "p") hasPara = true;
+                    if (k == "p") plain.Append(blk.Text);
+                    for (int it = 0; it < blk.Items.Count; it++)
+                    {
+                        plain.Append(blk.Items[it].Label);
+                        plain.Append(blk.Items[it].Value);
+                        plain.Append(blk.Items[it].Text);
+                        if (blk.Items[it].Label.Length > 0) hasGrid = true;
+                    }
+                    for (int r = 0; r < blk.Rows.Count; r++)
+                        for (int c = 0; c < blk.Rows[r].Length; c++) plain.Append(blk.Rows[r][c]);
+                    plain.Append('\n');
+                }
+            }
+            // 行内标记残留：解析后不应再出现 ** ~~ ` 或 [x](y) 这类控制符
+            string once = plain.ToString();
+            int residue = 0;
+            List<TextRun> runs = ParseInline(once, FBase, CText, true);
+            StringBuilder joined = new StringBuilder();
+            for (int r = 0; r < runs.Count; r++) joined.Append(runs[r].Text);
+            string flat = joined.ToString();
+            if (flat.IndexOf("**", StringComparison.Ordinal) >= 0) residue++;
+            if (flat.IndexOf("~~", StringComparison.Ordinal) >= 0) residue++;
+            if (flat.IndexOf('`') >= 0) residue++;
+            if (flat.IndexOf("](", StringComparison.Ordinal) >= 0) residue++;
+            if (flat.IndexOf("![", StringComparison.Ordinal) >= 0) residue++;
+            if (residue > 0) residueMsgs++;
+            if (hasGrid) msgGrid++;
+            if (hasTable) msgTable++;
+            if (hasList) msgList++;
+            if (hasPara) msgPara++;
+            det.Append(n.Id);
+            det.Append('\t');
+            det.Append(doc.Sections.Count);
+            det.Append('\t');
+            det.Append(hasGrid ? "G" : "-");
+            det.Append(hasTable ? "T" : "-");
+            det.Append(hasList ? "L" : "-");
+            det.Append(hasPara ? "P" : "-");
+            det.Append('\t');
+            det.Append(residue);
+            det.Append('\t');
+            det.Append(n.Title);
+            det.Append('\n');
+        }
+        rep.AppendLine("=== 正文解析体检 ===");
+        rep.AppendLine("通知条数: " + all.Count);
+        rep.AppendLine("小节总数: " + secTotal + "，平均 " + (all.Count == 0 ? 0 : (double)secTotal / all.Count).ToString("F2", CultureInfo.InvariantCulture) + "，最多 " + secMax);
+        rep.AppendLine("正文为空/无块: " + zero);
+        rep.AppendLine("含键值网格: " + msgGrid + "，含表格: " + msgTable + "，含列表: " + msgList + "，含段落: " + msgPara);
+        rep.AppendLine("行内标记残留(条): " + residueMsgs);
+        StringBuilder kb = new StringBuilder();
+        foreach (KeyValuePair<string, int> kvp in kinds)
+        {
+            if (kb.Length > 0) kb.Append("，");
+            kb.Append(kvp.Key + "=" + kvp.Value);
+        }
+        rep.AppendLine("块统计: " + kb.ToString());
+        rep.AppendLine();
+        rep.AppendLine("id\t小节\tG/T/L/P\t残留\t标题");
+        rep.Append(det.ToString());
+        string outPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mdreport.txt");
+        File.WriteAllText(outPath, rep.ToString(), new UTF8Encoding(true));
+    }
     private static void RunViewer(string uri)
     {
         try
@@ -2616,7 +4113,7 @@ internal static class Program
 
             Panel sidebar = new Panel();
             sidebar.Dock = DockStyle.Left;
-            sidebar.Width = 320;
+            sidebar.Width = Metrics.SidebarW;
             sidebar.BackColor = CPanel2;
 
             form.Controls.Add(main);
@@ -2625,12 +4122,13 @@ internal static class Program
             // ── 自绘标题栏（无边框窗口）──
             Panel titleBar = new Panel();
             titleBar.Dock = DockStyle.Top;
-            titleBar.Height = 38;
+            titleBar.Height = Metrics.TitleBarH;
             titleBar.BackColor = CPanel2;
 
             Label titleLbl = new Label();
             titleLbl.Text = AppTitle;
-            titleLbl.SetBounds(14, 10, 420, 20);
+            titleLbl.SetBounds(14, (Metrics.TitleBarH - 20) / 2, 420, 20);
+            titleLbl.TextAlign = ContentAlignment.MiddleLeft;
             titleLbl.ForeColor = CText;
             titleLbl.Font = fontBase;
             titleLbl.BackColor = CPanel2;
@@ -2694,22 +4192,26 @@ internal static class Program
 
             Panel catHead = new Panel();
             catHead.Dock = DockStyle.Top;
-            catHead.Height = 36;
+            catHead.Height = Metrics.CatHeadH;
             catHead.BackColor = CPanel2;
 
             Label catTitle = new Label();
             catTitle.Text = "标签分类";
-            catTitle.SetBounds(12, 12, 150, 18);
+            catTitle.SetBounds(12, (Metrics.CatHeadH - 18) / 2, 150, 18);
+            catTitle.TextAlign = ContentAlignment.MiddleLeft;
             catTitle.ForeColor = CMuted;
             catTitle.Font = fontSmall;
 
-            Button markAllBtn = FlatButton("", "\uE8FB", 222, 5, 28, false);
-            markAllBtn.Height = 26;
-            Button cleanBtn = FlatButton("", "\uE74D", 252, 5, 28, false);
-            cleanBtn.Height = 26;
+            // 三个小按钮从右边缘反推（右留白 10、按钮 28 宽、间距 2），不再写死 222/252/282
+            int catBtnY = (Metrics.CatHeadH - Metrics.CatBtnH) / 2;
+            int catBtnX = Metrics.SidebarW - 10 - 28;
             // E115 Settings：与 E713 同尺寸(14x14)，但齿形抗锯齿落点更对称
-            Button settingsBtn = FlatButton("", "\uE115", 282, 5, 28, true);
-            settingsBtn.Height = 26;
+            Button settingsBtn = FlatButton("", "\uE115", catBtnX, catBtnY, 28, true);
+            settingsBtn.Height = Metrics.CatBtnH;
+            Button cleanBtn = FlatButton("", "\uE74D", catBtnX - 30, catBtnY, 28, false);
+            cleanBtn.Height = Metrics.CatBtnH;
+            Button markAllBtn = FlatButton("", "\uE8FB", catBtnX - 60, catBtnY, 28, false);
+            markAllBtn.Height = Metrics.CatBtnH;
 
             ToolTip tips = new ToolTip();
             tips.SetToolTip(markAllBtn, "全部标记为已读");
@@ -2728,18 +4230,18 @@ internal static class Program
             Panel tagPanel = new Panel();
             tagPanel.Dock = DockStyle.Top;
             tagPanel.Height = 32;
-            tagPanel.BackColor = Color.FromArgb(0x16, 0x18, 0x1c);
+            tagPanel.BackColor = CTagPanelBg;
 
             CustomList list = new CustomList();
             list.Dock = DockStyle.Fill;
             list.BackColor = CPanel2;
             list.ForeColor = CText;
-            list.ItemHeight = 80;
+            list.ItemHeight = Metrics.RowH;
             list.Font = fontBase;
 
             Panel listHead = new Panel();
             listHead.Dock = DockStyle.Top;
-            listHead.Height = 30;
+            listHead.Height = Metrics.ListHeadH;
             listHead.BackColor = CPanel2;
 
             Panel listWrap = new Panel();
@@ -2762,42 +4264,90 @@ internal static class Program
             sidebar.Controls.Add(tagPanel);
             sidebar.Controls.Add(catHead);
 
+            Panel titleRow = new Panel();
+            titleRow.Dock = DockStyle.Top;
+            titleRow.Height = 34;
+            titleRow.BackColor = CCard;
+            titleRow.Padding = new Padding(0, 0, 0, 4);
+
+            SegToggle modeToggle = new SegToggle();
+            modeToggle.Dock = DockStyle.Right;
+            modeToggle.Width = 104;
+            modeToggle.Index = 0;
+
             Label titleLabel = new Label();
-            titleLabel.Dock = DockStyle.Top;
-            titleLabel.Height = 44;
-            titleLabel.Padding = new Padding(20, 16, 20, 0);
+            titleLabel.Dock = DockStyle.Fill;
+            titleLabel.Padding = new Padding(0, 0, 8, 0);   // GutterOK: 右侧 8px 给分段开关留空
             titleLabel.Font = fontTitle;
             titleLabel.ForeColor = Color.White;
+            titleLabel.BackColor = CCard;
+            titleLabel.TextAlign = ContentAlignment.MiddleLeft;
             titleLabel.AutoEllipsis = true;
+
+            titleRow.Controls.Add(titleLabel);
+            titleRow.Controls.Add(modeToggle);
 
             Panel metaPanel = new Panel();
             metaPanel.Dock = DockStyle.Top;
-            metaPanel.Height = 30;
-            metaPanel.BackColor = CPanel;
+            metaPanel.Height = Metrics.MetaH;
+            metaPanel.BackColor = CCard;
+
+            List<KeyValuePair<int, int>> linkRanges = new List<KeyValuePair<int, int>>();
 
             WheelRich bodyBox = new WheelRich();
             bodyBox.Dock = DockStyle.Fill;
             bodyBox.BorderStyle = BorderStyle.None;
-            bodyBox.BackColor = CPanel;
-            bodyBox.ForeColor = Color.FromArgb(0xd7, 0xda, 0xe0);
+            bodyBox.BackColor = CCard;
+            bodyBox.ForeColor = CBodyText;
             bodyBox.ReadOnly = true;
             bodyBox.WordWrap = true;
-            bodyBox.DetectUrls = true;
+            bodyBox.DetectUrls = false;     // 自己识别 + 上色，避免 RichEdit 的强制系统蓝
             bodyBox.ScrollBars = RichTextBoxScrollBars.Vertical;
             bodyBox.Font = fontBase;
+            bodyBox.TabStop = false;        // 只读正文不参与 Tab，避免一进来就画插入符
+            bodyBox.MouseClick += delegate(object s3, MouseEventArgs e3)
+            {
+                if (e3.Button != MouseButtons.Left) return;
+                int ci;
+                try { ci = bodyBox.GetCharIndexFromPosition(e3.Location); }
+                catch { return; }
+                for (int i = 0; i < linkRanges.Count; i++)
+                {
+                    if (ci < linkRanges[i].Key || ci >= linkRanges[i].Value) continue;
+                    string text = bodyBox.Text;
+                    int st = linkRanges[i].Key, len = linkRanges[i].Value - st;
+                    if (st >= 0 && len > 0 && st + len <= text.Length) OpenExternal(text.Substring(st, len));
+                    return;
+                }
+            };
+            bodyBox.IsLinkAt = delegate(int ci)
+            {
+                for (int i = 0; i < linkRanges.Count; i++)
+                {
+                    if (ci >= linkRanges[i].Key && ci < linkRanges[i].Value) return true;
+                }
+                return false;
+            };
+
+            int bodyMode = 0;        // 0 = 卡片（默认）  1 = 原文
+            CardBody cardBody = new CardBody();
+            cardBody.Dock = DockStyle.Fill;
+            cardBody.BackColor = CCard;
+            cardBody.Visible = false;
 
             Panel bodyPad = new Panel();
             bodyPad.Dock = DockStyle.Fill;
-            bodyPad.Padding = new Padding(20, 8, 16, 8);
-            bodyPad.BackColor = CPanel;
+            bodyPad.Padding = new Padding(0, Metrics.BodyPadTop, 0, 0);
+            bodyPad.BackColor = CCard;
             CapsuleBar bodyBar = new CapsuleBar();
             bodyBar.Dock = DockStyle.Right;
-            bodyBar.BackColor = CPanel;
-            bodyBar.GetTotal = delegate { return bodyBox.GetLineFromCharIndex(bodyBox.TextLength) + 1; };
-            bodyBar.GetVisible = delegate { return Math.Max(1, bodyBox.ClientSize.Height / Math.Max(1, bodyBox.Font.Height)); };
-            bodyBar.GetFirst = delegate { return (int)SendMessage(bodyBox.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero); };
+            bodyBar.BackColor = CCard;
+            bodyBar.GetTotal = delegate { return bodyMode == 0 ? Math.Max(1, cardBody.ContentHeight) : bodyBox.GetLineFromCharIndex(bodyBox.TextLength) + 1; };
+            bodyBar.GetVisible = delegate { return bodyMode == 0 ? cardBody.ViewHeight : Math.Max(1, bodyBox.ClientSize.Height / Math.Max(1, bodyBox.Font.Height)); };
+            bodyBar.GetFirst = delegate { return bodyMode == 0 ? cardBody.Scroll : (int)SendMessage(bodyBox.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero); };
             bodyBar.SetFirst = delegate(int v)
             {
+                if (bodyMode == 0) { cardBody.Scroll = v; return; }
                 try
                 {
                     int cur = (int)SendMessage(bodyBox.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
@@ -2807,7 +4357,11 @@ internal static class Program
             };
 
             bodyPad.Controls.Add(bodyBox);
+            bodyPad.Controls.Add(cardBody);
             bodyPad.Controls.Add(bodyBar);
+            cardBody.Scrolled += delegate { bodyBar.Invalidate(); };
+            cardBody.Resize += delegate { bodyBar.Invalidate(); };
+
             bodyBox.HandleCreated += delegate { HideNativeScrollbar(bodyBox); };
             list.Scrolled += delegate { listBar.Invalidate(); };
             bodyBox.Wheeled += delegate { bodyBar.Invalidate(); };
@@ -2827,7 +4381,7 @@ internal static class Program
 
             Panel footer = new Panel();
             footer.Dock = DockStyle.Bottom;
-            footer.Height = 52;
+            footer.Height = Metrics.DetailFooterH;
             footer.BackColor = CPanel2;
 
             Button markBtn = FlatButton("标记未读", "\uE8FB", 0, 10, 110, false);
@@ -2844,10 +4398,29 @@ internal static class Program
             footer.Resize += delegate { placeFooter(null, EventArgs.Empty); };
             placeFooter(null, EventArgs.Empty);
 
-            main.Controls.Add(bodyPad);
+            Panel cardHost = new Panel();
+            cardHost.Dock = DockStyle.Fill;
+            cardHost.BackColor = CPanel;
+            cardHost.Padding = new Padding(Metrics.HostPadX, Metrics.HostPadY, Metrics.HostPadX, Metrics.HostPadY);
+
+            CardPanel card = new CardPanel();
+            card.Dock = DockStyle.Fill;
+            // 右侧留白要额外扣掉胶囊滚动条宽度，否则正文右边界会比左边界多缩 13px（旧的 16/6 就是这样来的）
+            card.Padding = new Padding(Metrics.CardPadX, Metrics.CardPadY, Metrics.CardPadX - Metrics.ScrollW, Metrics.CardPadBottom);
+
+            Panel headSep = new Panel();
+            headSep.Dock = DockStyle.Top;
+            headSep.Height = 1;
+            headSep.BackColor = CCardLine;
+
+            card.Controls.Add(bodyPad);
+            card.Controls.Add(headSep);
+            card.Controls.Add(metaPanel);
+            card.Controls.Add(titleRow);
+            cardHost.Controls.Add(card);
+
+            main.Controls.Add(cardHost);
             main.Controls.Add(footer);
-            main.Controls.Add(metaPanel);
-            main.Controls.Add(titleLabel);
 
             List<Notice> view = new List<Notice>();
             string listHeadText = "";
@@ -2859,6 +4432,16 @@ internal static class Program
             string currentUrl = "";
             Notice current = null;
             bool loading = false;
+
+            modeToggle.Changed += delegate
+            {
+                bodyMode = modeToggle.Index;
+                bool hasNotice = current != null;
+                cardBody.Visible = hasNotice && bodyMode == 0;
+                bodyBox.Visible = hasNotice && bodyMode != 0;
+                bodyBar.Invalidate();
+                bodyBar.Invalidate();
+            };
 
             Action relayoutChips = null;
             Action rebuildChips = null;
@@ -2979,20 +4562,42 @@ internal static class Program
                     hintLabel.Text = view.Count == 0 ? "该分类下没有通知\n换个标签看看，或等待新的推送" : "点击左侧列表查看详情";
                     hintLabel.Visible = true;
                     bodyBox.Visible = false;
+                    cardBody.Visible = false;
                     metaPanel.Invalidate();
                     bodyBox.Text = "";
                     currentUrl = "";
+                    linkRanges.Clear();
                     current = null;
                     return;
                 }
                 Notice n = view[idx];
                 current = n;
                 hintLabel.Visible = false;
-                bodyBox.Visible = true;
                 titleLabel.Text = n.Title;
                 bodyBox.Text = DisplayText(n.Body).Replace("\n", Environment.NewLine);
                 HideNativeScrollbar(bodyBox);
                 currentUrl = n.Url == null ? "" : n.Url;
+                string cardText = bodyBox.Text;
+                cardBody.Visible = bodyMode == 0;
+                bodyBox.Visible = bodyMode != 0;
+                modeToggle.Visible = true;
+                if (currentUrl.Length > 0 && cardText.IndexOf(currentUrl, StringComparison.Ordinal) < 0)
+                    cardText = cardText + Environment.NewLine + Environment.NewLine + currentUrl;
+                cardBody.SetDoc(ParseDoc(cardText));
+                linkRanges.Clear();
+                foreach (Match lm in LinkRegex.Matches(bodyBox.Text))
+                {
+                    linkRanges.Add(new KeyValuePair<int, int>(lm.Index, lm.Index + lm.Length));
+                }
+                for (int li = 0; li < linkRanges.Count; li++)
+                {
+                    int len = linkRanges[li].Value - linkRanges[li].Key;
+                    if (len <= 0) continue;
+                    bodyBox.Select(linkRanges[li].Key, len);
+                    bodyBox.SelectionFont = FBaseUnder;
+                    bodyBox.SelectionColor = CLinkText;
+                }
+                bodyBox.Select(0, 0);
                 markBtn.Text = readIds.Contains(n.Id) ? "标记未读" : "标记已读";
                 markBtn.Invalidate();
                 metaPanel.Invalidate();
@@ -3000,10 +4605,10 @@ internal static class Program
 
             metaPanel.Paint += delegate(object sender2, PaintEventArgs e)
             {
-                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                Ui.Smooth(e.Graphics);
                 using (SolidBrush pb = new SolidBrush(metaPanel.BackColor)) e.Graphics.FillRectangle(pb, metaPanel.ClientRectangle);
                 Notice n = current;
-                int x = 20;
+                int x = 0;
                 int y = 4;
                 string time = n != null ? n.Time : "";
                 DrawInk(e.Graphics, time, fontSmall, new Rectangle(x, y, TextAdvance(time, fontSmall) + 6, BadgeHeight), CMuted, 0);
@@ -3011,44 +4616,44 @@ internal static class Program
                 if (n != null)
                 {
                     bool unreadMeta = !readIds.Contains(n.Id);
-                    x += DrawBadge(e.Graphics, unreadMeta ? "未读" : "已读", x, y, fontSmall,
+                    int limitW = metaPanel.Width - 2;
+                    Action<string, Color, Color, Color> badge = delegate(string btxt, Color bbg, Color bline, Color bfg)
+                    {
+                        int bw = BadgeWidth(btxt, fontSmall);
+                        if (x + bw > limitW) return;   // 窗口变窄时整枚跳过，不画半个徽标
+                        x += DrawBadge(e.Graphics, btxt, x, y, fontSmall, bbg, bline, bfg) + 6;
+                    };
+                    badge(unreadMeta ? "未读" : "已读",
                         unreadMeta ? CChipBg : CBadgeReadBg,
                         unreadMeta ? CChipLine : CBadgeReadLine,
-                        unreadMeta ? CChipText : CBadgeReadText) + 6;
-                    if (n.Src.StartsWith("sc3")) x += DrawBadge(e.Graphics, "Server酱³", x, y, fontSmall, CBadgeBg, CBorderStrong, CChipUnselText) + 6;
-                    else if (n.Src.Length > 0) x += DrawBadge(e.Graphics, "本地投递", x, y, fontSmall, CBadgeBg, CBorderStrong, CChipUnselText) + 6;
-                    foreach (string t in n.Tags)
-                    {
-                        x += DrawBadge(e.Graphics, "#" + t, x, y, fontSmall, CChipBg, CChipLine, CChipText) + 6;
-                    }
+                        unreadMeta ? CChipText : CBadgeReadText);
+                    if (n.Src.StartsWith("sc3")) badge("Server酱³", CBadgeBg, CBorderStrong, CChipUnselText);
+                    else if (n.Src.Length > 0) badge("本地投递", CBadgeBg, CBorderStrong, CChipUnselText);
+                    foreach (string t in n.Tags) badge("#" + t, CChipBg, CChipLine, CChipText);
                 }
             };
 
             listHead.Paint += delegate(object sender2, PaintEventArgs e)
             {
                 using (SolidBrush pb = new SolidBrush(listHead.BackColor)) e.Graphics.FillRectangle(pb, listHead.ClientRectangle);
-                DrawInk(e.Graphics, "通知", fontSmall, new Rectangle(12, 0, 80, listHead.Height), CMuted, 0);
-                DrawInk(e.Graphics, listHeadText, fontSmall, new Rectangle(listHead.Width - 92, 0, 80, listHead.Height), CDim, 2);
+                DrawInk(e.Graphics, "通知", fontSmall, new Rectangle(Ui.RowPadX, 0, 80, listHead.Height), CMuted, 0);
+                DrawInk(e.Graphics, listHeadText, fontSmall, new Rectangle(listHead.Width - Ui.RowPadX - 80, 0, 80, listHead.Height), CDim, 2);
                 using (Pen sep = new Pen(CBorder)) e.Graphics.DrawLine(sep, 0, listHead.Height - 1, listHead.Width, listHead.Height - 1);
             };
 
             tagPanel.Paint += delegate(object sender2, PaintEventArgs e)
             {
-                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                Ui.Smooth(e.Graphics);
                 using (SolidBrush pb = new SolidBrush(tagPanel.BackColor)) e.Graphics.FillRectangle(pb, tagPanel.ClientRectangle);
                 for (int i = 0; i < chipRects.Count && i < chipLabels.Count; i++)
                 {
                     bool sel = (i == chipSel);
                     Rectangle r = chipRects[i];
-                    using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(r, 10))
-                    {
-                        using (SolidBrush b = new SolidBrush(sel ? CChipSelBg : CChipUnselBg)) e.Graphics.FillPath(b, path);
-                        using (Pen pen = new Pen(sel ? CChipSelLine : CBorderStrong)) e.Graphics.DrawPath(pen, path);
-                    }
+                    Ui.Pill(e.Graphics, r, r.Height / 2, sel ? CChipSelBg : CChipUnselBg, sel ? CChipSelLine : CBorderStrong);
                     DrawInk(e.Graphics, chipLabels[i], fontChip, r,
                         sel ? CChipSelText : CChipUnselText, 1);   // 水平居中（原来左对齐 + 手写 9/-12 内缩）
                 }
-                using (Pen sep = new Pen(Color.FromArgb(0x3a, 0x3f, 0x47))) e.Graphics.DrawLine(sep, 0, tagPanel.Height - 1, tagPanel.Width, tagPanel.Height - 1);
+                using (Pen sep = new Pen(CTagSep)) e.Graphics.DrawLine(sep, 0, tagPanel.Height - 1, tagPanel.Width, tagPanel.Height - 1);
             };
 
             tagPanel.MouseClick += delegate(object sender2, MouseEventArgs e2)
@@ -3073,52 +4678,61 @@ internal static class Program
                 if (index < 0 || index >= view.Count) return;
                 Notice n = view[index];
                 bool sel = (index == list.SelectedIndex);
-                using (Pen line = new Pen(Color.FromArgb(0x23, 0x26, 0x2b))) g.DrawLine(line, r.X + 8, r.Bottom - 1, r.Right - 8, r.Bottom - 1);
                 bool unread = !readIds.Contains(n.Id);
+                int padX = Ui.RowPadX;
+                int textW = r.Width - padX * 2;
+                using (Pen line = new Pen(CCard)) g.DrawLine(line, r.X + Ui.RowSepInset, r.Bottom - 1, r.Right - Ui.RowSepInset, r.Bottom - 1);
                 if (unread)
                 {
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    using (SolidBrush dot = new SolidBrush(CAccent)) g.FillEllipse(dot, r.X + 6, r.Y + 12, 6, 6);
+                    Ui.Smooth(g);
+                    using (SolidBrush dot = new SolidBrush(CAccent)) g.FillEllipse(dot, r.X + Ui.GapXS, r.Y + Ui.RowTitleCy - 3, 6, 6);
                 }
-                Rectangle titleRect = new Rectangle(r.X + 16, r.Y + 7, r.Width - 32, 20);
-                TextRenderer.DrawText(g, n.Title, list.Font, titleRect,
-                    unread ? Color.White : Color.FromArgb(0x86, 0x8c, 0x95),
+                // 标题 / 预览都按「行高盒子居中」放，不再用固定 20/19 高盒子顶对齐（那会让基线比左侧圆点高 2px）
+                int titleH = Ui.Height(list.Font);
+                Rectangle titleRect = new Rectangle(r.X + padX, r.Y + Ui.RowTitleCy - titleH / 2, textW, titleH);
+                Ui.Text(g, n.Title, list.Font, titleRect,
+                    unread ? Color.White : CMuted,
                     TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
 
                 string prevText = PreviewText(n.Body);
                 if (prevText.Length > 0)
                 {
-                    Rectangle prevRect = new Rectangle(r.X + 16, r.Y + 29, r.Width - 32, 19);
-                    TextRenderer.DrawText(g, prevText, fontSmall, prevRect,
-                        sel ? Color.FromArgb(0x8b, 0x92, 0x9c) : Color.FromArgb(0x63, 0x69, 0x72),
+                    int prevH = Ui.Height(fontSmall);
+                    Rectangle prevRect = new Rectangle(r.X + padX, r.Y + Ui.RowPrevCy - prevH / 2, textW, prevH);
+                    Ui.Text(g, prevText, fontSmall, prevRect,
+                        sel ? CPreviewSel : CPreviewDim,
                         TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 }
 
-                int cx = r.X + 16;
+                int cx = r.X + padX;
                 int shown = 0;
+                int metaTop = r.Y + Ui.RowMetaTop;
                 foreach (string t in n.Tags)
                 {
                     if (shown >= 3) break;
                     int used;
-                    DrawChip(g, "#" + t, cx, r.Y + 51, fontTag, out used);
-                    cx += used + 5;
+                    DrawChip(g, "#" + t, cx, metaTop, fontTag, out used);
+                    cx += used + Ui.GapXS;
                     shown++;
                 }
                 if (n.Tags.Count > 3)
                 {
-                    Size moreSize = TextRenderer.MeasureText("+" + (n.Tags.Count - 3).ToString(CultureInfo.InvariantCulture), fontTag, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
-                    TextRenderer.DrawText(g, "+" + (n.Tags.Count - 3).ToString(CultureInfo.InvariantCulture), fontTag,
-                        new Rectangle(cx + 2, r.Y + 52, moreSize.Width + 4, moreSize.Height), CMuted, TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    cx += moreSize.Width + 8;
+                    string moreTxt = "+" + (n.Tags.Count - 3).ToString(CultureInfo.InvariantCulture);
+                    int moreW = Ui.Advance(moreTxt, fontTag);
+                    DrawInk(g, moreTxt, fontTag, new Rectangle(cx + 2, metaTop, moreW + 4, Ui.PillH), CMuted, 0);
+                    cx += moreW + 8;
                 }
 
+                // 时间与 tag 同一竖直中心（原来时间行中心比 chip 中心高 2.5px）
                 string timeShort = n.Time.Length >= 16 ? n.Time.Substring(0, 16) : n.Time;
                 int timeInkW = IconInk(timeShort, fontSmall).Width;
-                int timeRight = r.X + r.Width - 14;
+                int timeRight = r.X + r.Width - padX;
                 if (timeRight - timeInkW > cx + 8)
                 {
-                    DrawInk(g, timeShort, fontSmall, new Rectangle(r.X, r.Y + 48, r.Width - 14, 20), CDim, 2);
-                }            };
+                    int timeH = Ui.Height(fontSmall);
+                    DrawInk(g, timeShort, fontSmall, new Rectangle(r.X, metaTop + (Ui.PillH - timeH) / 2, r.Width - padX, timeH), CDim, 2);
+                }
+            };
 
             Action persistRead = delegate
             {
@@ -3284,6 +4898,7 @@ internal static class Program
                 {
                     Log("viewer shown: client=" + form.ClientSize.Width + "x" + form.ClientSize.Height + " dpi=" + form.DeviceDpi + " list=" + list.ClientSize.Width + "x" + list.ClientSize.Height + " itemH=" + list.ItemHeight + " tags=" + tagPanel.Height + " head=" + catHead.Height);
                     form.ClientSize = new Size(1000, 600);
+                    form.ActiveControl = null;     // 只读正文不该自动获得焦点（否则正文前会画出一条插入符）
                     form.Invalidate(true);
                     form.Update();
                 }
