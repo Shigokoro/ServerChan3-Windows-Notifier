@@ -17,9 +17,12 @@ using Windows.UI.Notifications;
 
 internal static class Program
 {
-    private const string Version = "0.1.2";   // 版本号只在正式发版时修改（见本地 dev/DEVNOTES.md）
+    private const string Version = "0.1.3";   // 版本号只在正式发版时修改（见本地 dev/DEVNOTES.md）
     private const string Sc3LoginUrl = "https://bot.ftqq.com/login/by/sendkey";
     private const string Sc3InboxUrl = "https://bot.ftqq.com/sc3/push/index";
+    private const string ScMaxApi = "https://api.max.ft07.com";
+    private const string ScMaxTokenFile = "scmax.token";
+    private const string ScMaxStateFile = "scmax.state";
 
     private static string _host = "127.0.0.1";
     private static int _port = 8765;
@@ -32,6 +35,7 @@ internal static class Program
     private static string _seenPath = SeenFile;
     private static string _readPath = ReadFile;
     private static long _count = 0;
+    private static int _idSeq = 0;
     private static DateTime _startUtc = DateTime.UtcNow;
 
     private const string AppTitle = "Server酱3 推送通知";
@@ -41,9 +45,14 @@ internal static class Program
     private const string NavFile = "nav.txt";
     private const string IniFile = "PushReceiver.ini";
     private const string LogFile = "PushReceiver.log";
-    private const int PollMinSeconds = 5;
-    private const int PollMaxSeconds = 3600;
-    private const int BadgeHeight = 19;          // 详情行徽标高度（时间与徽标共用，保证同一竖直基准）
+    private const int SyncIntervalSeconds = 15;   // 固定同步间隔（官方 App 走 APNs/HMS 推送、无可配置间隔，故本程序不自造设置项）
+    private const int BadgeHeight = 19;
+
+    // ── 存储与请求边界：并发写串行化 / 单条过大正文 / 请求体上限 ──
+    private const int MaxBodyChars = 20000;          // 单条正文入库上限（字符）
+    private const int MaxStoreEntries = 2000;        // 通知记录条数上限（超出按条数裁剪，不再按字节砍到 300）
+    private const int MaxRequestBodyBytes = 262144;  // /notify 请求体上限 256 KB
+    private static readonly object _storeLock = new object();          // 详情行徽标高度（时间与徽标共用，保证同一竖直基准）
 
     private static string _sendKey = "";
 
@@ -167,9 +176,20 @@ internal static class Program
         catch (Exception ex) { Log("aumid register failed: " + ex.Message); }
     }
     private static bool _pollEnabled = true;
-    private static int _pollInterval = 15;
     private static string _firstRunMode = "import";
     private static string _sc3Token = "";
+    // ---- Server酱 Max（SCMax）接收 ----
+    private static string _scmaxEmail = "";
+    private static string _scmaxToken = "";
+    private static string _scmaxAuthError = "";   // 401 时间戳：令牌被服务端拒绝，需要重新登录
+    private static string _scmaxLastError = "";   // Max 通道最近一次同步错误（与 SC3 的错误分开，别串台）
+    private static long _scmaxAfterId = 0;
+    private static string _scmaxLastOk = "";      // 上次成功同步的 server_time（UTC ISO）
+    private static bool _scmaxGap = false;        // 距上次同步超过中转保留窗口时置真
+    private static string _scmaxSource = "auto"; // auto | sc3 | scmax
+    private static string _scmaxPlan = "";        // 会员与用量摘要（只读展示，不提供充值入口）
+    private static string _scmaxPlanShort = "";   // 设置页单行版本
+    private static DateTime _scmaxPlanAt = DateTime.MinValue;
     private static string _sc3LastSync = "";
     private static string _sc3LastError = "";
     private static int _sc3Count = 0;
@@ -179,6 +199,10 @@ internal static class Program
     private static readonly HashSet<string> _seen = new HashSet<string>();
     private static readonly List<object> _keepAlive = new List<object>();
     private static readonly ManualResetEventSlim _syncNow = new ManualResetEventSlim(false);
+    // 事件触发同步：PC 没有推送通道，等价手段是「回到前台就拉一次」——
+    // 睡眠/休眠恢复、解锁/登录回来、打开详情窗口这三个时刻立刻同步，不必等下一个 tick。
+    private static Microsoft.Win32.PowerModeChangedEventHandler _powerHook = null;
+    private static Microsoft.Win32.SessionSwitchEventHandler _sessionHook = null;
 
     private sealed class Notice
     {
@@ -210,6 +234,15 @@ internal static class Program
         _seenPath = Path.Combine(baseDir, SeenFile);
         _readPath = Path.Combine(baseDir, ReadFile);
         LoadConfig(Path.Combine(baseDir, IniFile));
+        // 设置页/查看器这类一次性进程也会访问 HTTPS，TLS 必须在分支之前就打开
+        ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+        // 安全默认：监听非回环地址却没设 token 时强制退回 127.0.0.1（否则同网段任何人都能读通知）
+        string listenProbe = (_host == null ? "" : _host.Trim());
+        if (listenProbe != "127.0.0.1" && listenProbe != "localhost" && listenProbe != "::1" && _token.Length == 0)
+        {
+            Log("listen=" + listenProbe + " 但 token 为空：为安全起见改为 127.0.0.1（需要局域网请先设 token）");
+            _host = "127.0.0.1";
+        }
 
         foreach (string a in args)
         {
@@ -269,13 +302,19 @@ internal static class Program
             }
             try
             {
-                ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                TcpListener listener = new TcpListener(IPAddress.Parse(_host), _port);
+                IPAddress bindAddr;
+                if (!IPAddress.TryParse(_host, out bindAddr))
+                {
+                    Log("listen=" + _host + " 不是合法 IP，回退 127.0.0.1");
+                    bindAddr = IPAddress.Loopback;
+                    _host = "127.0.0.1";
+                }
+                TcpListener listener = new TcpListener(bindAddr, _port);
                 listener.Start();
                 Log("started v" + Version + " on http://" + _host + ":" + _port + "/ appid=" + _appId +
-                    " click=" + _clickMode + " sc3poll=" + (_pollEnabled && _sendKey.Length > 0 ? "on/" + _pollInterval + "s" : "off"));
+                    " click=" + _clickMode + " sc3poll=" + (_pollEnabled && _sendKey.Length > 0 ? "on/" + SyncIntervalSeconds + "s" : "off"));
                 Thread pollThread = new Thread(PollLoop);
                 pollThread.IsBackground = true;
                 pollThread.Start();
@@ -318,6 +357,7 @@ internal static class Program
                 _tray = tray;
                 RefreshTrayIcon();
                 Log("tray icon created");
+                HookSystemSyncTriggers();
                 Application.Run(new ApplicationContext());
             }
             catch (Exception ex)
@@ -377,7 +417,7 @@ internal static class Program
         }
         catch { }
         int n = 0;
-        foreach (Notice x in LoadStore(500)) if (!read.Contains(x.Id)) n++;
+        foreach (Notice x in LoadStore(MaxStoreEntries)) if (!read.Contains(x.Id)) n++;
         return n;
     }
 
@@ -394,7 +434,27 @@ internal static class Program
             ToastNotificationManager.History.Clear(_appId);
             Log("cleared windows toasts (own appid only: " + _appId + ")");
         }
-        catch (Exception ex) { Log("clear windows toasts failed: " + ex.Message); }
+        catch (Exception ex)
+        {
+            // 实测：查看器这类「非守护」进程调 WinRT 历史清理会抛 E_UNEXPECTED(0x8000FFFF)，守护进程自己清则正常。
+            // 不退化成别的清法（仍然是同一个 AUMID，只清本应用），改为请守护进程代清。
+            if (ex.HResult == unchecked((int)0x8000FFFF) && ClearToastsViaDaemon())
+            {
+                Log("clear windows toasts delegated to daemon");
+                return;
+            }
+            Log("clear windows toasts failed: " + ex.Message);
+        }
+    }
+
+    private static bool ClearToastsViaDaemon()
+    {
+        try
+        {
+            string r = HttpRequest(LocalUrl("/cleartoasts"), "GET", null, null);
+            return r != null && r.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0;
+        }
+        catch { return false; }
     }
 
     // 当前已无未读时才清（单个已读不会误清）
@@ -464,10 +524,6 @@ internal static class Program
                 case "poll":
                     _pollEnabled = !(v == "0" || v.ToLowerInvariant() == "false");
                     break;
-                case "poll_interval":
-                    int pi;
-                    if (int.TryParse(v, out pi)) _pollInterval = Math.Min(PollMaxSeconds, Math.Max(PollMinSeconds, pi));
-                    break;
                 case "firstrun":
                     if (v.Length > 0) _firstRunMode = v.ToLowerInvariant();
                     break;
@@ -478,8 +534,16 @@ internal static class Program
                 case "toast_tag":
                     _toastTag = !(v == "0" || v.ToLowerInvariant() == "false");
                     break;
+                case "source":
+                    if (v.Length > 0) _scmaxSource = v.ToLowerInvariant();
+                    break;
+                case "scmax_email":
+                    _scmaxEmail = v;
+                    break;
             }
         }
+        LoadScMaxToken();
+        LoadScMaxState();
     }
 
     private static string DefaultConfig()
@@ -499,8 +563,12 @@ internal static class Program
             "# ---- Server酱3 收件箱（官方服务器，非公开接口，见 README）----",
             "# sendkey: 官网 sc3.ft07.com 的 SendKey（留空=不启用）",
             "sendkey=",
+            "",
+            "# ---- Server酱 Max（SCMax）：邮箱验证码登录，token 用 DPAPI 加密存 scmax.token ----",
+            "# source: auto=有 Max token 就用 Max，否则用 SC3；也可写 sc3 / scmax 强制指定",
+            "source=auto",
+            "scmax_email=",
             "poll=1",
-            "poll_interval=15",
             "# firstrun: import=首次只弹最新一条(默认) / all=全部弹出 / skip=只入库不弹",
             "firstrun=import",
             "# debug: 0/1/2 —— 1=首次同步记录服务端字段名(默认), 2=另记首条原始JSON(含正文)",
@@ -517,7 +585,11 @@ internal static class Program
         try
         {
             FileInfo fi = new FileInfo(_logPath);
-            if (fi.Exists && fi.Length > 1048576) File.Delete(_logPath);
+            if (fi.Exists && fi.Length > 1048576)
+            {
+                string oldLog = _logPath + ".1";
+                try { if (File.Exists(oldLog)) File.Delete(oldLog); File.Move(_logPath, oldLog); } catch { }
+            }
             File.AppendAllText(_logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine, new UTF8Encoding(false));
         }
         catch { }
@@ -549,74 +621,379 @@ internal static class Program
             for (int i = start; i < all.Count; i++) sb.Append(all[i]).Append(Environment.NewLine);
             File.WriteAllText(_seenPath, sb.ToString(), new UTF8Encoding(false));
         }
+        catch (Exception ex) { Log("seen save error: " + ex.Message); }
+    }
+
+    // ---------------- Server酱 Max（SCMax）接收 ----------------
+    // 说明：这是官方 App 内部使用的非公开接口（文档未公开），仅用于个人在本机接收；
+    // 接口变动时由 UseScMax()/异常回退到 SC3 通道，不会静默失效。
+    // 只使用 auth / messages / billing(只读展示) 三类，不调用任何下单、兑换、iap 接口。
+
+    private static bool UseScMax()
+    {
+        if (_scmaxToken.Length == 0) return false;
+        if (_scmaxSource == "sc3") return false;
+        return true;
+    }
+
+    private static string ScMaxTokenPath() { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ScMaxTokenFile); }
+    private static string ScMaxStatePath() { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ScMaxStateFile); }
+
+    private static void LoadScMaxToken()
+    {
+        try
+        {
+            string p = ScMaxTokenPath();
+            if (!File.Exists(p)) return;
+            byte[] raw = Convert.FromBase64String(File.ReadAllText(p).Trim());
+            byte[] plain = System.Security.Cryptography.ProtectedData.Unprotect(raw, null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            _scmaxToken = Encoding.UTF8.GetString(plain);
+            Log("scmax token loaded (length " + _scmaxToken.Length + ")");
+        }
+        catch (Exception ex) { Log("scmax token load failed: " + ex.Message); }
+    }
+
+    private static void SaveScMaxToken(string token)
+    {
+        byte[] enc = System.Security.Cryptography.ProtectedData.Protect(Encoding.UTF8.GetBytes(token), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+        File.WriteAllText(ScMaxTokenPath(), Convert.ToBase64String(enc), new UTF8Encoding(false));
+        _scmaxToken = token;
+        _scmaxAuthError = "";   // 重新登录成功，清掉「登录失效」标记
+        SaveScMaxState();
+    }
+
+    private static void LoadScMaxState()
+    {
+        try
+        {
+            string p = ScMaxStatePath();
+            if (!File.Exists(p)) return;
+            foreach (string raw in File.ReadAllLines(p))
+            {
+                int eq = raw.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = raw.Substring(0, eq).Trim();
+                string v = raw.Substring(eq + 1).Trim();
+                if (k == "after_id") { long x; if (long.TryParse(v, out x) && x >= 0) _scmaxAfterId = x; }
+                else if (k == "last_ok") { _scmaxLastOk = v; }
+                else if (k == "auth_error") { _scmaxAuthError = v; }
+            }
+        }
         catch { }
+    }
+
+    private static void SaveScMaxState()
+    {
+        try
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("after_id=").Append(_scmaxAfterId.ToString(CultureInfo.InvariantCulture)).Append(Environment.NewLine);
+            sb.Append("last_ok=").Append(_scmaxLastOk).Append(Environment.NewLine);
+            if (_scmaxAuthError.Length > 0) sb.Append("auth_error=").Append(_scmaxAuthError).Append(Environment.NewLine);
+            File.WriteAllText(ScMaxStatePath(), sb.ToString(), new UTF8Encoding(false));
+        }
+        catch (Exception ex) { Log("scmax state save failed: " + ex.Message); }
+    }
+
+    private static string HttpJson(string url, string jsonBody, string bearer)
+    {
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = jsonBody == null ? "GET" : "POST";
+        req.Timeout = 20000;
+        req.ReadWriteTimeout = 20000;
+        req.UserAgent = "WinPushReceiver/" + Version;
+        req.Accept = "application/json";
+        if (!string.IsNullOrEmpty(bearer)) req.Headers["Authorization"] = "Bearer " + bearer;
+        if (jsonBody != null)
+        {
+            req.ContentType = "application/json";
+            byte[] payload = Encoding.UTF8.GetBytes(jsonBody);
+            req.ContentLength = payload.Length;
+            using (Stream rs = req.GetRequestStream()) rs.Write(payload, 0, payload.Length);
+        }
+        try
+        {
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+        catch (WebException we)
+        {
+            if (we.Response != null)
+            {
+                string body = "";
+                try { using (StreamReader sr = new StreamReader(we.Response.GetResponseStream(), Encoding.UTF8)) body = sr.ReadToEnd(); } catch { }
+                throw new Exception("HTTP " + (int)((HttpWebResponse)we.Response).StatusCode + " " + body);
+            }
+            throw;
+        }
+    }
+
+    private static string ScMaxErr(string json)
+    {
+        try
+        {
+            Dictionary<string, object> root = TryParseJson(json);
+            string msg = Field(root, "message");
+            string code = Field(root, "code");
+            if (string.IsNullOrEmpty(msg)) return json;
+            return (string.IsNullOrEmpty(code) ? "" : code + ": ") + msg;
+        }
+        catch { return json; }
+    }
+
+    private static void ScMaxSendCode(string email)
+    {
+        string body = "{\"email\":\"" + JsonEscape(email) + "\"}";
+        try { HttpJson(ScMaxApi + "/api/v1/auth/otp/send", body, null); }
+        catch (Exception ex) { throw new Exception("发送验证码失败：" + ex.Message); }
+    }
+
+    private static string ScMaxLogin(string email, string code)
+    {
+        string body = "{\"email\":\"" + JsonEscape(email) + "\",\"code\":\"" + JsonEscape(code) + "\"}";
+        string resp = HttpJson(ScMaxApi + "/api/v1/auth/otp/verify", body, null);
+        Dictionary<string, object> root = TryParseJson(resp);
+        string token = Field(root, "token");
+        if (string.IsNullOrEmpty(token)) throw new Exception("登录失败：" + ScMaxErr(resp));
+        SaveScMaxToken(token);
+        Dictionary<string, object> user = AsMap(root != null && root.ContainsKey("user") ? root["user"] : null);
+        string mail = Field(user, "email");
+        _scmaxEmail = string.IsNullOrEmpty(mail) ? email : mail;
+        Log("scmax login ok (token length " + token.Length + ", email=" + _scmaxEmail + ")");
+        ScMaxRefreshPlan(true);
+        return token;
+    }
+
+    private static string IsoToLocalText(string iso)
+    {
+        if (string.IsNullOrEmpty(iso)) return "";
+        DateTime dt;
+        if (DateTime.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out dt))
+            return dt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        return iso;
+    }
+
+    private static List<string> StringArray(Dictionary<string, object> m, string key)
+    {
+        List<string> list = new List<string>();
+        if (m == null) return list;
+        object v;
+        if (!m.TryGetValue(key, out v) || v == null) return list;
+        object[] arr = AsArray(v);
+        if (arr == null) return list;
+        foreach (object o in arr)
+        {
+            string s = Convert.ToString(o);
+            if (!string.IsNullOrEmpty(s)) list.Add(s.Trim());
+        }
+        return list;
+    }
+
+    private static void ScMaxRefreshPlan(bool force)
+    {
+        if (_scmaxToken.Length == 0) return;
+        if (!force && (DateTime.Now - _scmaxPlanAt).TotalMinutes < 10) return;
+        try
+        {
+            string resp = HttpJson(ScMaxApi + "/api/v1/billing/plans", null, _scmaxToken);
+            Dictionary<string, object> root = TryParseJson(resp);
+            if (root == null) return;
+            Dictionary<string, object> ent = AsMap(root.ContainsKey("entitlement") ? root["entitlement"] : null);
+            Dictionary<string, object> usage = AsMap(root.ContainsKey("usage") ? root["usage"] : null);
+            string a = Field(ent, "active");
+            bool active = (a == "True" || a == "true");
+            string tier = Field(ent, "tier");
+            string exp = IsoToLocalText(Field(ent, "expires_at"));
+            if (exp.Length > 10) exp = exp.Substring(0, 10);
+            string plan = active ? (tier == "pro" ? "Max 会员" : ("会员 / " + tier)) : "免费版";
+            string used = Field(usage, "used_today");
+            string quota = Field(usage, "daily_quota");
+            string retain = Field(usage, "retention_hours");
+            string keyTxt = Nz(Field(usage, "key_count")) + "/" + Nz(Field(usage, "key_limit"));
+            string devTxt = Nz(Field(usage, "device_count")) + "/" + Nz(Field(usage, "device_limit"));
+            _scmaxPlan = "会员：" + plan + "　到期：" + (exp.Length > 0 ? exp : "—")
+                + "　今日：" + Nz(used) + "/" + Nz(quota) + " 条"
+                + "　中转保留：" + Nz(retain) + " 小时"
+                + "　Key：" + keyTxt + "　设备：" + devTxt;
+            _scmaxPlanShort = "会员：" + plan + " · 到期 " + (exp.Length > 0 ? exp : "—") + " · 今日 " + Nz(used) + "/" + Nz(quota);
+            _scmaxPlanAt = DateTime.Now;
+            Log("scmax plan: " + _scmaxPlan);
+        }
+        catch (Exception ex) { Log("scmax plan refresh failed: " + ex.Message); }
+    }
+
+    private static void PollOnceScMax(ref bool firstRun)
+    {
+        if (_scmaxToken.Length == 0) throw new Exception("scmax: 未登录");
+        string prevOk = _scmaxLastOk;
+        string retained = null;
+        int fresh = 0, toasted = 0, pages = 0;
+        while (pages < 20)
+        {
+            pages++;
+            string url = ScMaxApi + "/api/v1/messages/sync?after_id=" + _scmaxAfterId.ToString(CultureInfo.InvariantCulture);
+            string resp = HttpJson(url, null, _scmaxToken);
+            Dictionary<string, object> root = TryParseJson(resp);
+            if (root == null) throw new Exception("scmax sync returned non-JSON");
+            retained = Field(root, "retained_since");
+            string serverTime = Field(root, "server_time");
+            object[] items = AsArray(root.ContainsKey("items") ? root["items"] : null);
+            List<ScMsg> page = new List<ScMsg>();
+            long maxId = _scmaxAfterId;
+            if (items != null)
+            {
+                foreach (object o in items)
+                {
+                    Dictionary<string, object> m = AsMap(o);
+                    if (m == null) continue;
+                    ScMsg msg = new ScMsg();
+                    msg.Id = Field(m, "id");
+                    if (msg.Id == null) continue;
+                    msg.Title = Field(m, "title");
+                    msg.Body = Field(m, "desp");
+                    if (string.IsNullOrEmpty(msg.Body)) msg.Body = Field(m, "short");
+                    msg.Time = IsoToLocalText(Field(m, "created_at"));
+                    msg.Tags = StringArray(m, "tags");
+                    if (msg.Title == null) msg.Title = "(无标题)";
+                    if (msg.Body == null) msg.Body = "";
+                    page.Add(msg);
+                    long nid;
+                    if (long.TryParse(msg.Id, out nid) && nid > maxId) maxId = nid;
+                }
+            }
+            page.Sort(delegate(ScMsg a, ScMsg b) { return string.CompareOrdinal(a.Time, b.Time); });
+            for (int i = 0; i < page.Count; i++)
+            {
+                ScMsg m = page[i];
+                long nid2;
+                if (long.TryParse(m.Id, out nid2) && nid2 > _scmaxAfterId) _scmaxAfterId = nid2;
+                string seenKey = "max:" + m.Id;     // 与 SC3 的 id 空间隔离，避免同号误判为已见
+                if (_seen.Contains(seenKey)) continue;
+                string link = ExtractFirstLink(m.Body);
+                string recId = "scmax-" + m.Id;
+                AppendStore("scmax", m.Id, recId, m.Title, m.Body, link, m.Time, m.Tags);
+                bool doToast = true;
+                if (firstRun && _firstRunMode == "skip") doToast = false;
+                if (firstRun && _firstRunMode == "import" && i != page.Count - 1) doToast = false;
+                if (doToast) { ShowToast(recId, m.Title, m.Body, link, m.Tags); toasted++; }
+                _seen.Add(seenKey);
+                fresh++;
+            }
+            if (maxId > _scmaxAfterId) _scmaxAfterId = maxId;
+            if (serverTime != null) _scmaxLastOk = serverTime;
+            string hm = Field(root, "has_more");
+            bool hasMore = (hm == "True" || hm == "true");
+            if (!hasMore) break;
+        }
+        if (!string.IsNullOrEmpty(retained) && prevOk.Length > 0)
+            _scmaxGap = (string.CompareOrdinal(prevOk, retained) < 0);
+        SaveScMaxState();
+        firstRun = false;
+        _sc3LastSync = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+        _sc3LastError = "";
+        _scmaxLastError = "";
+        if (_scmaxAuthError.Length > 0)
+        {
+            _scmaxAuthError = "";   // 本次同步成功 ⇒ 令牌有效，清掉「登录失效」标记
+            SaveScMaxState();
+            Log("scmax auth recovered");
+        }
+        if (fresh > 0)
+        {
+            SaveSeen();
+            Interlocked.Add(ref _sc3Count, fresh);
+            Log("scmax sync: " + fresh + " new, " + toasted + " toasted, after_id=" + _scmaxAfterId.ToString(CultureInfo.InvariantCulture) + ", gap=" + (_scmaxGap ? "1" : "0"));
+        }
+        ScMaxRefreshPlan(false);
+        RefreshTrayIcon();
     }
 
     private static void PollLoop()
     {
         LoadSeen();
         bool firstRun = !File.Exists(_seenPath);
-        Log("sc3 poll loop started (firstRun=" + firstRun + ", interval=" + _pollInterval + "s, sendkey=" + (_sendKey.Length > 0 ? "set" : "empty") + ")");
+        Log("poll loop started (firstRun=" + firstRun + ", interval=" + SyncIntervalSeconds + "s, source=" + (_scmaxToken.Length > 0 && _scmaxSource != "sc3" ? "scmax" : "sc3") + ", sendkey=" + (_sendKey.Length > 0 ? "set" : "empty") + ")");
         while (true)
         {
             try
             {
-                if (!_pollEnabled || _sendKey.Length == 0)
+                if (!_pollEnabled || (_sendKey.Length == 0 && _scmaxToken.Length == 0))
                 {
                     RefreshTrayIcon();      // 轮询关闭时也定期同步红点（被读/清理仍要反映）
                     _syncNow.Wait(30000);
                     _syncNow.Reset();
                     continue;
                 }
-                string token = EnsureSc3Token();
-                List<ScMsg> msgs = FetchInbox(token, 1);
-                msgs.Sort(delegate(ScMsg a, ScMsg b) { return string.CompareOrdinal(a.Time, b.Time); });
-
-                List<ScMsg> fresh = new List<ScMsg>();
-                foreach (ScMsg m in msgs)
-                {
-                    if (!_seen.Contains(m.Id)) fresh.Add(m);
-                }
-
-                int toasted = 0;
-                for (int i = 0; i < fresh.Count; i++)
-                {
-                    ScMsg m = fresh[i];
-                    string url = ExtractFirstLink(m.Body);
-                    string recId = "sc3-" + m.Id;
-                    AppendStore("sc3", m.Id, recId, m.Title, m.Body, url, m.Time, m.Tags);
-                    bool isLast = (i == fresh.Count - 1);
-                    bool doToast = true;
-                    if (firstRun && _firstRunMode == "skip") doToast = false;
-                    if (firstRun && _firstRunMode == "import" && !isLast) doToast = false;
-                    if (doToast)
-                    {
-                        ShowToast(recId, m.Title, m.Body, url, m.Tags);
-                        toasted++;
-                    }
-                    _seen.Add(m.Id);
-                }
-                if (fresh.Count > 0)
-                {
-                    SaveSeen();
-                    _sc3Count += fresh.Count;
-                    Log("sc3 sync: " + msgs.Count + " in inbox, " + fresh.Count + " new, " + toasted + " toasted");
-                }
-                firstRun = false;
-                _sc3LastSync = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                _sc3LastError = "";
-                RefreshTrayIcon();          // 新消息入库后同步托盘红点
+                if (UseScMax()) PollOnceScMax(ref firstRun);
+                else PollOnceSc3(ref firstRun);
             }
             catch (Exception ex)
             {
-                _sc3LastError = ex.Message;
+                if (UseScMax()) _scmaxLastError = ex.Message;   // Max 的错误只记在 Max 名下
+                else _sc3LastError = ex.Message;
                 string msg = ex.Message;
-                if (msg.Contains("401") || msg.Contains("token")) _sc3Token = "";
-                Log("sc3 poll error: " + msg);
+                if (msg.Contains("HTTP 401"))
+                {
+                    if (UseScMax())
+                    {
+                        _scmaxToken = "";
+                        _scmaxAuthError = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                        // 令牌已被服务端拒绝，删除本地密文：否则每次启动都会再撞一次 401，也没法回到登录表单
+                        try { if (File.Exists(ScMaxTokenPath())) File.Delete(ScMaxTokenPath()); } catch { }
+                        SaveScMaxState();
+                        Log("scmax token rejected (401)：登录已失效，已删除本地令牌并回退到兼容通道；请到设置页重新登录");
+                    }
+                    else _sc3Token = "";
+                }
+                else if (msg.Contains("token")) _sc3Token = "";
+                Log("poll error: " + msg);
             }
-            _syncNow.Wait(_pollInterval * 1000);
+            _syncNow.Wait(SyncIntervalSeconds * 1000);
             _syncNow.Reset();
         }
+    }
+
+    private static void PollOnceSc3(ref bool firstRun)
+    {
+        string token = EnsureSc3Token();
+        List<ScMsg> msgs = FetchInbox(token, 1);
+        msgs.Sort(delegate(ScMsg a, ScMsg b) { return string.CompareOrdinal(a.Time, b.Time); });
+
+        List<ScMsg> fresh = new List<ScMsg>();
+        foreach (ScMsg m in msgs)
+        {
+            if (!_seen.Contains(m.Id)) fresh.Add(m);
+        }
+
+        int toasted = 0;
+        for (int i = 0; i < fresh.Count; i++)
+        {
+            ScMsg m = fresh[i];
+            string url = ExtractFirstLink(m.Body);
+            string recId = "sc3-" + m.Id;
+            AppendStore("sc3", m.Id, recId, m.Title, m.Body, url, m.Time, m.Tags);
+            bool isLast = (i == fresh.Count - 1);
+            bool doToast = true;
+            if (firstRun && _firstRunMode == "skip") doToast = false;
+            if (firstRun && _firstRunMode == "import" && !isLast) doToast = false;
+            if (doToast)
+            {
+                ShowToast(recId, m.Title, m.Body, url, m.Tags);
+                toasted++;
+            }
+            _seen.Add(m.Id);
+        }
+        if (fresh.Count > 0)
+        {
+            SaveSeen();
+            Interlocked.Add(ref _sc3Count, fresh.Count);
+            Log("sc3 sync: " + msgs.Count + " in inbox, " + fresh.Count + " new, " + toasted + " toasted");
+        }
+        firstRun = false;
+        _sc3LastSync = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+        _sc3LastError = "";
+        RefreshTrayIcon();          // 新消息入库后同步托盘红点
     }
 
     private static void FullResync()
@@ -862,7 +1239,8 @@ internal static class Program
                 NetworkStream stream = client.GetStream();
 
                 string method, target, headers, body;
-                if (!ReadRequest(stream, out method, out target, out headers, out body)) return;
+                bool tooLarge;
+                if (!ReadRequest(stream, out method, out target, out headers, out body, out tooLarge)) return;
 
                 string pathOnly = target;
                 string query = "";
@@ -880,6 +1258,21 @@ internal static class Program
                     return;
                 }
 
+                if (tooLarge)
+                {
+                    Log("rejected: request body too large (" + target + ")");
+                    Respond(stream, 413, "{\"ok\":false,\"error\":\"body too large (max " + MaxRequestBodyBytes + " bytes)\"}");
+                    return;
+                }
+
+                // token 非空时，所有路由统一鉴权（以前只有 /notify 校验，/notifications 等在局域网里是裸奔的）
+                if (_token.Length > 0 && !TokenOk(headers, query))
+                {
+                    Log("rejected: missing/invalid token (" + pathOnly + ")");
+                    Respond(stream, 403, "{\"ok\":false,\"error\":\"bad token\"}");
+                    return;
+                }
+
                 if (method == "GET" && pathOnly == "/health")
                 {
                     long up = (long)(DateTime.UtcNow - _startUtc).TotalSeconds;
@@ -888,7 +1281,13 @@ internal static class Program
                         ",\"count\":" + _count.ToString(CultureInfo.InvariantCulture) +
                         ",\"sc3\":{\"enabled\":" + ((_pollEnabled && _sendKey.Length > 0) ? "true" : "false") +
                         ",\"lastSync\":\"" + _sc3LastSync + "\",\"newMessages\":" + _sc3Count.ToString(CultureInfo.InvariantCulture) +
-                        ",\"lastError\":\"" + JsonEscape(_sc3LastError) + "\"}}");
+                        ",\"lastError\":\"" + JsonEscape(_sc3LastError) + "\"}" +
+                        ",\"source\":\"" + (UseScMax() ? "scmax" : "sc3") + "\"" +
+                        ",\"scmax\":{\"email\":\"" + JsonEscape(_scmaxEmail) + "\",\"gap\":" + (_scmaxGap ? "true" : "false") +
+                        ",\"afterId\":" + _scmaxAfterId.ToString(CultureInfo.InvariantCulture) +
+                        ",\"authError\":\"" + JsonEscape(_scmaxAuthError) + "\"" +
+                        ",\"lastError\":\"" + JsonEscape(_scmaxLastError) + "\"" +
+                        ",\"plan\":\"" + JsonEscape(_scmaxPlan) + "\"}}");
                     return;
                 }
 
@@ -911,7 +1310,7 @@ internal static class Program
                     int limit = 50;
                     string lim = QueryValue(query, "limit");
                     int parsed;
-                    if (!string.IsNullOrEmpty(lim) && int.TryParse(lim, out parsed) && parsed > 0) limit = parsed;
+                    if (!string.IsNullOrEmpty(lim) && int.TryParse(lim, out parsed) && parsed > 0) limit = Math.Min(parsed, 1000);
                     List<Notice> all = LoadStore(limit);
                     StringBuilder sb = new StringBuilder();
                     sb.Append("{\"ok\":true,\"total\":").Append(all.Count.ToString(CultureInfo.InvariantCulture)).Append(",\"items\":[");
@@ -929,6 +1328,24 @@ internal static class Program
                 {
                     OpenSettings();
                     Respond(stream, 200, "{\"ok\":true}");
+                    return;
+                }
+
+                if (method == "GET" && pathOnly == "/cleartoasts")
+                {
+                    // 由守护进程代清：只清本应用 AUMID 的通知；这里直接调 WinRT，避免与 ClearWindowsToasts 互相递归
+                    if (_appId == null || _appId.Length == 0) { Respond(stream, 400, "{\"ok\":false,\"error\":\"no appid\"}"); return; }
+                    try
+                    {
+                        ToastNotificationManager.History.Clear(_appId);
+                        Log("cleared windows toasts (daemon, own appid only: " + _appId + ")");
+                        Respond(stream, 200, "{\"ok\":true}");
+                    }
+                    catch (Exception cex)
+                    {
+                        Log("daemon clear toasts failed: " + cex.Message);
+                        Respond(stream, 500, "{\"ok\":false}");
+                    }
                     return;
                 }
 
@@ -960,13 +1377,6 @@ internal static class Program
                     Respond(stream, 405, "{\"ok\":false,\"error\":\"use POST\"}");
                     return;
                 }
-                if (_token.Length > 0 && !TokenOk(headers, query))
-                {
-                    Log("rejected: bad token");
-                    Respond(stream, 403, "{\"ok\":false,\"error\":\"bad token\"}");
-                    return;
-                }
-
                 string title = null, text = null, url = null;
                 List<string> tags = new List<string>();
                 Dictionary<string, object> map = TryParseJson(body);
@@ -1001,10 +1411,11 @@ internal static class Program
                 if (string.IsNullOrEmpty(title)) title = "通知";
                 if (text == null) text = "";
 
-                string id2 = DateTime.Now.ToString("yyyyMMddHHmmssfff");
+                // 毫秒时间戳并发会撞车，补一个进程内序号
+                string id2 = DateTime.Now.ToString("yyyyMMddHHmmssfff") + "-" + Interlocked.Increment(ref _idSeq).ToString(CultureInfo.InvariantCulture);
                 AppendStore("http", "", id2, title, text, url, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), tags);
                 ShowToast(id2, title, text, url, tags);
-                _count++;
+                Interlocked.Increment(ref _count);
                 Log("toast #" + _count + " id=" + id2 + " title=" + title);
                 Respond(stream, 200, "{\"ok\":true,\"count\":" + _count.ToString(CultureInfo.InvariantCulture) + ",\"id\":\"" + id2 + "\"}");
             }
@@ -1044,7 +1455,15 @@ internal static class Program
     private static string JsonEscape(string s)
     {
         if (string.IsNullOrEmpty(s)) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+        StringBuilder sb = new StringBuilder(s.Length + 8);
+        foreach (char c in s)
+        {
+            if (c == '\\') sb.Append("\\\\");
+            else if (c == '"') sb.Append("\\\"");
+            else if (c < ' ') sb.Append(' ');   // 控制字符（\t \r \n 等）一律换成空格，避免产出非法 JSON
+            else sb.Append(c);
+        }
+        return sb.ToString();
     }
 
     private static string SerializeNotice(Notice n)
@@ -1061,6 +1480,52 @@ internal static class Program
         return ser.Serialize(d);
     }
 
+    // 带退避地打开文件：另一个进程（查看器 / CLI）可能正握着它
+    private static FileStream OpenStoreWithRetry(FileMode mode, FileAccess access)
+    {
+        int delay = 30;
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return new FileStream(_storePath, mode, access, FileShare.None); }
+            catch (IOException)
+            {
+                if (attempt >= 5) throw;
+                Thread.Sleep(delay);
+                delay = Math.Min(delay * 2, 480);
+            }
+        }
+    }
+
+    // 整文件重写一律「临时文件 + Replace」，避免写一半崩掉把文件截断
+    private static void ReplaceFileWithRetry(string path, string content)
+    {
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, content, new UTF8Encoding(false));
+        int delay = 30;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+                return;
+            }
+            catch (IOException)
+            {
+                if (attempt >= 5) { try { File.Delete(tmp); } catch { } throw; }
+                Thread.Sleep(delay);
+                delay = Math.Min(delay * 2, 480);
+            }
+        }
+    }
+
+    private static string ClampBody(string body)
+    {
+        if (body == null) return "";
+        if (body.Length <= MaxBodyChars) return body;
+        return body.Substring(0, MaxBodyChars) + "…（正文过长，已截断）";
+    }
+
     private static void AppendStore(string src, string srcId, string id, string title, string body, string url, string time, List<string> tags)
     {
         try
@@ -1069,13 +1534,19 @@ internal static class Program
             n.Id = id;
             n.Time = string.IsNullOrEmpty(time) ? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") : NormalizeTime(time);
             n.Title = title;
-            n.Body = body;
+            n.Body = ClampBody(body);
             n.Url = url == null ? "" : url;
             n.Src = src + (string.IsNullOrEmpty(srcId) ? "" : ":" + srcId);
             if (tags != null) n.Tags = tags;
-            File.AppendAllText(_storePath, SerializeNotice(n) + Environment.NewLine, new UTF8Encoding(false));
-            FileInfo fi = new FileInfo(_storePath);
-            if (fi.Exists && fi.Length > 524288) TrimStore(300);
+            lock (_storeLock)
+            {
+                using (FileStream fs = OpenStoreWithRetry(FileMode.Append, FileAccess.Write))
+                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.WriteLine(SerializeNotice(n));
+                }
+                TrimStoreIfNeeded();
+            }
         }
         catch (Exception ex)
         {
@@ -1083,8 +1554,29 @@ internal static class Program
         }
     }
 
+    // 只在条数超上限时裁剪（旧的「文件 >512KB 就砍到 300 条」会让一条大消息吃掉整段历史）
+    private static void TrimStoreIfNeeded()
+    {
+        try
+        {
+            FileInfo fi = new FileInfo(_storePath);
+            if (!fi.Exists || fi.Length < 262144) return;
+            int count = File.ReadAllLines(_storePath).Length;
+            if (count <= MaxStoreEntries) return;
+            TrimStore(MaxStoreEntries);
+        }
+        catch (Exception ex) { Log("store trim skipped: " + ex.Message); }
+    }
+
     private static string NormalizeTime(string t)
     {
+        if (string.IsNullOrEmpty(t)) return t;
+        // ISO / 带 Z 的时间统一按 UTC 转本地，避免与另一通道的本地时间混排错位
+        if (t.IndexOf('T') > 0 || t.TrimEnd().EndsWith("Z", StringComparison.OrdinalIgnoreCase))
+        {
+            string local = IsoToLocalText(t.Trim());
+            if (local.Length >= 19) return local;
+        }
         string s = t.Replace('T', ' ').Trim();
         int plus = s.IndexOf('+');
         if (plus > 0) s = s.Substring(0, plus);
@@ -1107,21 +1599,43 @@ internal static class Program
                 }
             }
         }
-        catch { }
+        catch (Exception ex) { Log("read ids load error: " + ex.Message); }
         return ids;
+    }
+
+    // 按「写入顺序」读回已读 id（HashSet 的遍历顺序是任意的，不能拿它当最近 N 条）
+    private static List<string> LoadReadOrder()
+    {
+        List<string> order = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        try
+        {
+            if (File.Exists(_readPath))
+            {
+                foreach (string rl in File.ReadAllLines(_readPath))
+                {
+                    string rt = rl.Trim();
+                    if (rt.Length > 0 && seen.Add(rt)) order.Add(rt);
+                }
+            }
+        }
+        catch (Exception ex) { Log("read ids load error: " + ex.Message); }
+        return order;
     }
 
     private static void SaveReadIds(HashSet<string> ids)
     {
         try
         {
-            List<string> all2 = new List<string>(ids);
-            int st = all2.Count > 3000 ? all2.Count - 3000 : 0;
+            List<string> order = LoadReadOrder();
+            HashSet<string> have = new HashSet<string>(order);
+            foreach (string id in ids) if (have.Add(id)) order.Add(id);
+            int st = order.Count > 3000 ? order.Count - 3000 : 0;
             StringBuilder sb = new StringBuilder();
-            for (int i = st; i < all2.Count; i++) sb.Append(all2[i]).Append(Environment.NewLine);
-            File.WriteAllText(_readPath, sb.ToString(), new UTF8Encoding(false));
+            for (int i = st; i < order.Count; i++) sb.Append(order[i]).Append(Environment.NewLine);
+            lock (_storeLock) ReplaceFileWithRetry(_readPath, sb.ToString());
         }
-        catch { }
+        catch (Exception ex) { Log("read ids save error: " + ex.Message); }
     }
 
     private static void RunCleanupOnly()
@@ -1154,7 +1668,7 @@ internal static class Program
         {
             StringBuilder sb = new StringBuilder();
             foreach (Notice n in items) sb.Append(SerializeNotice(n)).Append(Environment.NewLine);
-            File.WriteAllText(_storePath, sb.ToString(), new UTF8Encoding(false));
+            lock (_storeLock) ReplaceFileWithRetry(_storePath, sb.ToString());
         }
         catch (Exception ex)
         {
@@ -1206,11 +1720,14 @@ internal static class Program
 
     private static void TrimStore(int keep)
     {
-        List<Notice> all = LoadStore(int.MaxValue);
-        if (all.Count <= keep) return;
-        StringBuilder sb = new StringBuilder();
-        for (int i = all.Count - keep; i < all.Count; i++) sb.Append(SerializeNotice(all[i])).Append(Environment.NewLine);
-        File.WriteAllText(_storePath, sb.ToString(), new UTF8Encoding(false));
+        lock (_storeLock)
+        {
+            List<Notice> all = LoadStore(int.MaxValue);
+            if (all.Count <= keep) return;
+            StringBuilder sb = new StringBuilder();
+            for (int i = all.Count - keep; i < all.Count; i++) sb.Append(SerializeNotice(all[i])).Append(Environment.NewLine);
+            ReplaceFileWithRetry(_storePath, sb.ToString());
+        }
     }
 
     private static List<Notice> LoadStore(int limit)
@@ -1252,12 +1769,48 @@ internal static class Program
         return s == null ? "" : s;
     }
 
+    // 系统事件 → 立刻同步一次。委托必须存静态字段，避免被 GC 提前回收。
+    private static void HookSystemSyncTriggers()
+    {
+        try
+        {
+            _powerHook = delegate(object s, Microsoft.Win32.PowerModeChangedEventArgs e)
+            {
+                if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+                Log("power resume: trigger immediate sync");
+                _syncNow.Set();
+            };
+            Microsoft.Win32.SystemEvents.PowerModeChanged += _powerHook;
+            _sessionHook = delegate(object s, Microsoft.Win32.SessionSwitchEventArgs e)
+            {
+                if (e.Reason != Microsoft.Win32.SessionSwitchReason.SessionUnlock
+                    && e.Reason != Microsoft.Win32.SessionSwitchReason.SessionLogon
+                    && e.Reason != Microsoft.Win32.SessionSwitchReason.ConsoleConnect) return;
+                Log("session resumed: trigger immediate sync");
+                _syncNow.Set();
+            };
+            Microsoft.Win32.SystemEvents.SessionSwitch += _sessionHook;
+            Log("sync triggers hooked (power resume / session unlock / viewer open)");
+        }
+        catch (Exception ex) { Log("hook system events failed: " + ex.Message); }
+    }
+
     private static void OpenViewer(string id)
     {
         try
         {
+            _syncNow.Set();   // 打开详情＝回到前台，先拉一次再展示
             string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WinPushReceiver.exe");
-            string uri = "winpush://show?id=" + (string.IsNullOrEmpty(id) ? "latest" : id);
+            StringBuilder idSafe = new StringBuilder();
+            if (!string.IsNullOrEmpty(id))
+            {
+                foreach (char ch in id)
+                {
+                    if (idSafe.Length >= 64) break;
+                    if (char.IsLetterOrDigit(ch) || ch == '-' || ch == '_') idSafe.Append(ch);
+                }
+            }
+            string uri = "winpush://show?id=" + (idSafe.Length > 0 ? idSafe.ToString() : "latest");
             ProcessStartInfo psi = new ProcessStartInfo(exe, "--show \"" + uri + "\"");
             psi.UseShellExecute = false;
             Process.Start(psi);
@@ -1332,6 +1885,9 @@ internal static class Program
         }
     }
 
+    // 已废弃的配置键（保存时从 ini 中移除，避免旧值继续误导）
+    private static readonly HashSet<string> ObsoleteConfigKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "poll_interval" };
+
     private static void SaveConfigValues(string path, Dictionary<string, string> values)
     {
         List<string> lines = new List<string>();
@@ -1344,6 +1900,7 @@ internal static class Program
             int eq = line.IndexOf((char)61);
             if (eq <= 0) continue;
             string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+            if (ObsoleteConfigKeys.Contains(k)) { lines.RemoveAt(i); i--; continue; }   // 已废弃的键：保存时顺手清掉
             if (values.ContainsKey(k))
             {
                 lines[i] = k + "=" + values[k];
@@ -1361,10 +1918,9 @@ internal static class Program
     {
         StringBuilder sb = new StringBuilder();
         sb.Append("SendKey：").Append(_sendKey.Length > 0 ? "已配置（" + _sendKey.Length + " 字符）" : "未配置");
-        sb.Append("　轮询：").Append(_pollEnabled ? _pollInterval + " 秒" : "关闭");
         try
         {
-            string json = HttpRequest("http://127.0.0.1:" + _port + "/health", "GET", null, null);
+            string json = HttpRequest(LocalUrl("/health"), "GET", null, null);
             Dictionary<string, object> root = TryParseJson(json);
             Dictionary<string, object> sc3 = AsMap(root != null && root.ContainsKey("sc3") ? root["sc3"] : null);
             if (sc3 != null)
@@ -1382,6 +1938,36 @@ internal static class Program
         return sb.ToString();
     }
 
+    // 状态行：同步间隔固定为 SyncIntervalSeconds（官方 App 用系统推送、无可配置间隔），故只报数据源与标题前缀。
+    private static string LineSource(string srcTxt, bool toastTag)
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("数据源：").Append(srcTxt);
+        sb.Append("　　标题标签前缀：").Append(toastTag ? "开" : "关");
+        return sb.ToString();
+    }
+
+    private static Label MakeLabel(string text, Font font, Color color)
+    {
+        Label l = new Label();
+        l.Text = text;
+        l.TextAlign = ContentAlignment.MiddleLeft;
+        l.ForeColor = color;
+        l.Font = font;
+        l.AutoSize = false;
+        return l;
+    }
+
+    private static string MaskEmail(string mail)
+    {
+        if (string.IsNullOrEmpty(mail)) return "";
+        int at = mail.IndexOf('@');
+        if (at <= 0) return mail;
+        string name = mail.Substring(0, at);
+        int keep = name.Length <= 3 ? 1 : Math.Min(6, name.Length - 1);
+        return name.Substring(0, keep) + "•••" + mail.Substring(at);
+    }
+
     private static void RunSettings()
     {
         try
@@ -1389,15 +1975,15 @@ internal static class Program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string iniPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, IniFile);
+            if (_scmaxToken.Length > 0) ScMaxRefreshPlan(true);   // 只读：会员期限与用量，不涉及任何购买入口
 
-            Font fontBase, fontSmall;
-            fontBase = FBase;
-            fontSmall = FSmall;
+            Font fontBase = FBase;
+            Font fontSmall = FSmall;
 
             Form f = new Form();
             try { f.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             f.Text = AppTitle + " · 设置";
-            f.ClientSize = new Size(644, 470);
+            f.ClientSize = new Size(644, 520);
             f.StartPosition = FormStartPosition.CenterScreen;
             f.FormBorderStyle = FormBorderStyle.FixedDialog;
             f.MaximizeBox = false;
@@ -1406,32 +1992,29 @@ internal static class Program
             f.ForeColor = CText;
             f.Font = fontBase;
 
-            // 设置页所有纵向位置都由这条链推导（改间距只动 Layout.Gap*，不再逐个改 y）
-            int pageH = f.ClientSize.Height;
-            VStack page = new VStack(Metrics.PadSide, Metrics.PadTop, f.ClientSize.Width - Metrics.PadSide * 2);
-            Rectangle rKeyLbl = page.Take(Metrics.LabelH);
-            page.Gap(Metrics.Gap1 + 2);
-            Rectangle rKeyBox = page.Take(424, Metrics.FieldH);
-            page.Gap(Metrics.Gap2);
-            Rectangle rGetKey = page.Take(194, Metrics.BtnH);
-            page.Gap(Metrics.Gap4);
-            Rectangle rSep = page.Take(Metrics.SepH);
-            page.Gap(Metrics.Gap3);
-            Rectangle rCheck = page.Take(Metrics.CheckH);
-            page.Gap(Metrics.Gap3);
-            Rectangle rNum = page.Take(Metrics.CtrlH);
-            page.Gap(Metrics.Gap3);
-            Rectangle rStatus = page.Take(Metrics.StatusH);
+            bool maxIn = _scmaxToken.Length > 0;
+            bool sc3Open = !maxIn;   // 二选一：只有当前生效的通道默认展开；Max 登录后 SendKey 折叠为备选
 
-            Label lblKey = new Label();
-            lblKey.Text = "SendKey（sc3.ft07.com 登录后到 SendKey 页面复制账号主 SendKey）";
-            lblKey.Bounds = rKeyLbl;
-            lblKey.TextAlign = ContentAlignment.MiddleLeft;
-            lblKey.ForeColor = CMuted;
-            lblKey.Font = fontSmall;
+            // ---------- Max：未登录时的登录表单 ----------
+            Label lblMaxLbl = MakeLabel("Server酱 Max（推荐）：邮箱验证码登录，登录令牌只存在本机", fontSmall, CMuted);
+            TextBox mailBox = new TextBox();
+            mailBox.Text = _scmaxEmail;
+            Panel mailWrap = FieldWrap(mailBox, 330, Metrics.FieldH);
+            Button sendCodeBtn = FlatButton("发送验证码", "\uE724", 0, 0, 148, false);
+            TextBox codeBox = new TextBox();
+            Panel codeWrap = FieldWrap(codeBox, 200, Metrics.FieldH);
+            Button loginBtn = FlatButton("登录", "\uE77B", 0, 0, 108, false);
+            Label lblMaxInfo = MakeLabel("", fontSmall, CMuted);
 
+            // ---------- Max：已登录时的摘要 ----------
+            Label lblSum = MakeLabel("", fontBase, CText);
+            Label lblPlan = MakeLabel("", fontSmall, CMuted);
+            Button logoutBtn = FlatButton("退出登录", "\uE7E8", 0, 0, 118, false);
+
+            // ---------- SC3 兼容通道（默认折叠；已启用时默认展开） ----------
+            IconButton sc3Head = (IconButton)FlatButton("", "\uE70D", 0, 0, 372, false);
+            Label lblKey = MakeLabel("SendKey（sc3.ft07.com → SendKey 页面复制账号主 SendKey）", fontSmall, CMuted);
             Panel keyWrap = new Panel();
-            keyWrap.Bounds = rKeyBox;
             keyWrap.BackColor = CField;
             keyWrap.Paint += delegate(object s2, PaintEventArgs e2)
             {
@@ -1441,20 +2024,16 @@ internal static class Program
                 Ui.Smooth(kg);
                 Ui.Surface(kg, new Rectangle(0, 0, keyWrap.Width - 1, keyWrap.Height - 1), Ui.RadiusCard, Ui.SurfaceKind.Field);
             };
-
             TextBox keyBox = new TextBox();
             keyBox.BorderStyle = BorderStyle.None;
             keyBox.BackColor = CField;
             keyBox.ForeColor = CText;
             keyBox.Font = fontBase;
-            keyBox.SetBounds(12, 5, 372, 22);
             keyBox.Text = _sendKey;
             keyBox.UseSystemPasswordChar = true;
             keyBox.TabStop = false;
             keyWrap.Controls.Add(keyBox);
-
             EyeToggle eye = new EyeToggle();
-            eye.SetBounds(keyWrap.Width - 34, 4, 28, keyWrap.Height - 8);   // 完全落在边框内侧，不覆盖圆角/描边
             eye.Click += delegate(object s2, EventArgs e2)
             {
                 keyBox.UseSystemPasswordChar = !keyBox.UseSystemPasswordChar;
@@ -1462,47 +2041,17 @@ internal static class Program
                 eye.Invalidate();
             };
             keyWrap.Controls.Add(eye);
+            Button getKey = FlatButton("打开 SendKey 页面", "\uE774", 0, 0, 194, false);
 
-            Button getKey = FlatButton("打开 SendKey 页面", "\uE774", rGetKey.X, rGetKey.Y, rGetKey.Width, false);
-
+            // ---------- 自动同步与状态 ----------
             Panel sep1 = new Panel();
-            sep1.Bounds = rSep;
             sep1.BackColor = CBorder;
-
-            CheckBox pollChk = FlatCheckBox("启用 Server酱³ 收件箱轮询", rCheck.X, rCheck.Y, 260, _pollEnabled);
-
-            CheckBox tagChk = FlatCheckBox("通知标题显示 [标签]", rCheck.X + 280, rCheck.Y, 260, _toastTag);
-
-            Label verLabel = new Label();
-            verLabel.Text = "版本 " + Version;
-            verLabel.TextAlign = ContentAlignment.MiddleLeft;
-            int verY = Math.Min(pageH - Metrics.FooterH - Metrics.Gap3 - 18, rStatus.Bottom + Metrics.Gap3);
-            verLabel.SetBounds(Metrics.PadSide, verY, 220, 18);
-            // 内容变高时窗口跟着长高（固定对话框也能自适内容），不再让版本号与底栏重叠
-            int needH = Math.Max(pageH, rStatus.Bottom + Metrics.Gap3 + 18 + Metrics.Gap3 + Metrics.FooterH);
-            if (needH != pageH) { f.ClientSize = new Size(f.ClientSize.Width, needH); pageH = needH; }
-            verLabel.TextAlign = ContentAlignment.MiddleLeft;
-            verLabel.ForeColor = CDim;
-            verLabel.Font = fontSmall;
-
-            Label lblInt = new Label();
-            lblInt.Text = "轮询间隔（秒）";
-            lblInt.SetBounds(Metrics.PadSide, rNum.Y + (Metrics.CtrlH - Metrics.LabelH) / 2, 100, Metrics.LabelH);
-            lblInt.TextAlign = ContentAlignment.MiddleLeft;
-            lblInt.ForeColor = CMuted;
-            lblInt.Font = fontSmall;
-
-            NumberField interval = new NumberField();
-            interval.SetBounds(Metrics.PadSide + 108, rNum.Y, 100, Metrics.CtrlH);
-            interval.Minimum = PollMinSeconds;
-            interval.Maximum = PollMaxSeconds;
-            interval.Value = Math.Min(PollMaxSeconds, Math.Max(PollMinSeconds, _pollInterval));
+            CheckBox pollChk = FlatCheckBox("后台自动同步", 0, 0, 300, _pollEnabled);
+            CheckBox tagChk = FlatCheckBox("通知标题显示 [标签]", 0, 0, 240, _toastTag);
 
             string[] statusLines = new string[] { "", "", "" };
             Color[] statusColors = new Color[] { CText, CMuted, COk };
-
             Panel statusCard = new Panel();
-            statusCard.Bounds = rStatus;
             statusCard.BackColor = CPanel2;
             statusCard.Paint += delegate(object s2, PaintEventArgs e2)
             {
@@ -1518,6 +2067,7 @@ internal static class Program
                         new Rectangle(14, 10 + i * 28, statusCard.Width - 28, Ui.Height(sf)), statusColors[i], 0);
                 }
             };
+            Label verLabel = MakeLabel("版本 " + Version, fontSmall, CDim);
 
             Panel footer = new Panel();
             footer.Dock = DockStyle.Bottom;
@@ -1529,32 +2079,124 @@ internal static class Program
             Button save = FlatButton("保存并同步", "\uE74E", fbx, fbtnY, 138, true); fbx += 138 + Metrics.Gap2;
             Button sync = FlatButton("立即同步", "\uE72C", fbx, fbtnY, 118, false); fbx += 118 + Metrics.Gap2;
             Button close = FlatButton("关闭", "\uE711", fbx, fbtnY, 96, false);
-            footer.Controls.Add(test);
-            footer.Controls.Add(save);
-            footer.Controls.Add(sync);
-            footer.Controls.Add(close);
+            footer.Controls.Add(test); footer.Controls.Add(save); footer.Controls.Add(sync); footer.Controls.Add(close);
 
+            // ---------- 版本/通道摘要 + 布局（每次状态变化都重排，固定对话框也按内容自适应） ----------
+            Action refreshMax = null;
+            Action layout = null;
+
+            refreshMax = delegate
+            {
+                maxIn = _scmaxToken.Length > 0;
+                bool expired = _scmaxAuthError.Length > 0;
+                lblSum.Text = maxIn
+                    ? ("Max：已登录　" + MaskEmail(_scmaxEmail))
+                    : (expired ? "Max：登录已失效　请重新登录" : "Max：未登录");
+                lblSum.ForeColor = expired ? CWarn : (maxIn ? COk : CMuted);
+                lblPlan.Text = expired
+                    ? ("令牌被服务端拒绝（401 · " + _scmaxAuthError + "），重新登录后自动恢复；当前回退到下方兼容通道")
+                    : (maxIn
+                        ? (_scmaxPlanShort.Length > 0 ? _scmaxPlanShort : "正在读取会员与用量…")
+                        : "未登录时使用下方的 Server酱³ 兼容通道接收");
+                string sc3State = sc3Open ? "已展开" : "已折叠";
+                sc3Head.Text = "旧版兼容：Server酱³ SendKey｜" + sc3State;
+                sc3Head.Glyph = sc3Open ? "\uE70E" : "\uE70D";
+                f.Invalidate(true);
+            };
+
+            layout = delegate
+            {
+                int w = f.ClientSize.Width - Metrics.PadSide * 2;
+                int y = Metrics.PadTop;
+                int btnOff = (Metrics.FieldH - Metrics.BtnH) / 2;
+
+                if (maxIn)
+                {
+                    lblSum.SetBounds(Metrics.PadSide, y, w, Metrics.LabelH); y += Metrics.LabelH + Metrics.Gap1 + 2;
+                    lblPlan.SetBounds(Metrics.PadSide, y, w, Metrics.LabelH); y += Metrics.LabelH + Metrics.Gap2;
+                    logoutBtn.SetBounds(Metrics.PadSide, y, 118, Metrics.BtnH); y += Metrics.BtnH;
+                }
+                else
+                {
+                    lblMaxLbl.SetBounds(Metrics.PadSide, y, w, Metrics.LabelH); y += Metrics.LabelH + Metrics.Gap1 + 2;
+                    mailWrap.SetBounds(Metrics.PadSide, y, 330, Metrics.FieldH);
+                    sendCodeBtn.SetBounds(Metrics.PadSide + 342, y + btnOff, 148, Metrics.BtnH);
+                    y += Metrics.FieldH + Metrics.Gap2;
+                    codeWrap.SetBounds(Metrics.PadSide, y, 200, Metrics.FieldH);
+                    loginBtn.SetBounds(Metrics.PadSide + 212, y + btnOff, 108, Metrics.BtnH);
+                    y += Metrics.FieldH + Metrics.Gap1 + 2;
+                    lblMaxInfo.SetBounds(Metrics.PadSide, y, w, Metrics.LabelH); y += Metrics.LabelH;
+                }
+
+                y += Metrics.Gap4;
+                sc3Head.SetBounds(Metrics.PadSide, y, 300, Metrics.BtnH); y += Metrics.BtnH;
+                if (sc3Open)
+                {
+                    y += Metrics.Gap2;
+                    lblKey.SetBounds(Metrics.PadSide, y, w, Metrics.LabelH); y += Metrics.LabelH + Metrics.Gap1 + 2;
+                    keyWrap.SetBounds(Metrics.PadSide, y, 424, Metrics.FieldH); y += Metrics.FieldH + Metrics.Gap2;
+                    getKey.SetBounds(Metrics.PadSide, y, 194, Metrics.BtnH); y += Metrics.BtnH;
+                }
+
+                y += Metrics.Gap3;
+                pollChk.SetBounds(Metrics.PadSide, y, 300, Metrics.CheckH); y += Metrics.CheckH + Metrics.Gap2;
+                tagChk.SetBounds(Metrics.PadSide, y, 240, Metrics.CheckH); y += Metrics.CheckH + Metrics.Gap3;
+                sep1.SetBounds(Metrics.PadSide, y, w, Metrics.SepH); y += Metrics.SepH + Metrics.Gap3;
+                statusCard.SetBounds(Metrics.PadSide, y, w, Metrics.StatusH); y += Metrics.StatusH + Metrics.Gap3;
+                verLabel.SetBounds(Metrics.PadSide, y, 240, 18);
+
+                int needH = y + 18 + Metrics.Gap3 + Metrics.FooterH;
+                Rectangle wa = Screen.FromControl(f).WorkingArea;
+                if (needH > wa.Height - 60) needH = wa.Height - 60;
+                if (f.ClientSize.Height != needH) f.ClientSize = new Size(f.ClientSize.Width, needH);
+
+                lblMaxLbl.Visible = !maxIn; mailWrap.Visible = !maxIn; sendCodeBtn.Visible = !maxIn;
+                codeWrap.Visible = !maxIn; loginBtn.Visible = !maxIn; lblMaxInfo.Visible = !maxIn;
+                lblSum.Visible = maxIn; lblPlan.Visible = maxIn; logoutBtn.Visible = maxIn;
+                lblKey.Visible = sc3Open; keyWrap.Visible = sc3Open; getKey.Visible = sc3Open;
+
+                keyBox.SetBounds(12, 5, keyWrap.Width - 58, 22);
+                eye.SetBounds(keyWrap.Width - 34, 4, 28, keyWrap.Height - 8);
+                f.Invalidate(true);
+            };
+
+            // ---------- 状态行 ----------
             Action refreshStatus = null;
             refreshStatus = delegate
             {
-                statusLines[0] = "SendKey：" + (_sendKey.Length > 0 ? "已配置（" + _sendKey.Length + " 字符）" : "未配置")
-                    + "　　轮询：" + (_pollEnabled ? _pollInterval + " 秒" : "关闭")
-                    + "　　标题标签前缀：" + (_toastTag ? "开" : "关");
+                string srcTxt = UseScMax() ? "Server酱 Max" : "Server酱³";
                 statusColors[0] = CText;
                 try
                 {
-                    string json = HttpRequest("http://127.0.0.1:" + _port + "/health", "GET", null, null);
+                    string json = HttpRequest(LocalUrl("/health"), "GET", null, null);
                     Dictionary<string, object> root = TryParseJson(json);
+                    string liveSrc = Field(root, "source");
+                    if (liveSrc == "scmax") srcTxt = "Server酱 Max";
+                    else if (liveSrc == "sc3") srcTxt = "Server酱³";
+                    statusLines[0] = LineSource(srcTxt, _toastTag);
                     Dictionary<string, object> sc3 = AsMap(root != null && root.ContainsKey("sc3") ? root["sc3"] : null);
                     statusLines[1] = "守护进程：运行中　　上次同步：" + (sc3 != null ? Nz(Field(sc3, "lastSync")) : "")
                         + "　　本次已收：" + (sc3 != null ? Nz(Field(sc3, "newMessages")) : "0");
                     statusColors[1] = CMuted;
                     string err = sc3 != null ? Nz(Field(sc3, "lastError")) : "";
-                    statusLines[2] = err.Length > 0 ? ("上次错误：" + err) : "状态正常";
-                    statusColors[2] = err.Length > 0 ? CWarn : COk;
+                    Dictionary<string, object> mx = AsMap(root != null && root.ContainsKey("scmax") ? root["scmax"] : null);
+                    bool gap = false;
+                    if (mx != null) { string gv = Field(mx, "gap"); gap = (gv == "True" || gv == "true"); }
+                    // 守护进程侧的登录失效状态以 /health 为准（设置进程自己可能拿到的是旧状态）
+                    string liveAuthErr = mx != null ? Nz(Field(mx, "authError")) : "";
+                    _scmaxAuthError = liveAuthErr;
+                    string gapTxt = gap ? "注意：已超出服务端 72 小时中转窗口，可能漏消息" : "";
+                    string maxErr = mx != null ? Nz(Field(mx, "lastError")) : "";
+                    string authTxt = liveAuthErr.Length > 0 ? ("Max 登录已失效（" + liveAuthErr + "），请在下方重新登录") : "";
+                    if (authTxt.Length == 0 && srcTxt == "Server酱 Max" && maxErr.Length > 0) authTxt = "Max 同步失败：" + maxErr;
+                    statusLines[2] = authTxt.Length > 0 ? authTxt
+                        : (err.Length > 0 ? ("上次错误：" + err) : (gapTxt.Length > 0 ? gapTxt : "状态正常"));
+                    statusColors[2] = (authTxt.Length > 0 || err.Length > 0 || gap) ? CWarn : COk;
+                    refreshMax();
                 }
                 catch (Exception ex)
                 {
+                    statusLines[0] = LineSource(srcTxt, _toastTag);
                     statusLines[1] = "守护进程：未响应（" + ex.Message + "）";
                     statusColors[1] = CWarn;
                     statusLines[2] = "保存后配置仍会写入文件，下次启动生效。";
@@ -1563,28 +2205,112 @@ internal static class Program
                 statusCard.Invalidate();
             };
 
-            f.Controls.Add(lblKey);
-            f.Controls.Add(keyWrap);
-            f.Controls.Add(getKey);
-            f.Controls.Add(sep1);
-            f.Controls.Add(pollChk);
-            f.Controls.Add(tagChk);
-            f.Controls.Add(lblInt);
-            f.Controls.Add(interval);
+            f.Controls.Add(lblMaxLbl); f.Controls.Add(mailWrap); f.Controls.Add(sendCodeBtn);
+            f.Controls.Add(codeWrap); f.Controls.Add(loginBtn); f.Controls.Add(lblMaxInfo);
+            f.Controls.Add(lblSum); f.Controls.Add(lblPlan); f.Controls.Add(logoutBtn);
+            f.Controls.Add(sc3Head); f.Controls.Add(lblKey); f.Controls.Add(keyWrap); f.Controls.Add(getKey);
+            f.Controls.Add(sep1); f.Controls.Add(pollChk); f.Controls.Add(tagChk);
             f.Controls.Add(statusCard);
-            f.Controls.Add(verLabel);
-            f.Controls.Add(footer);
+            f.Controls.Add(verLabel); f.Controls.Add(footer);
+
+            // ---------- 交互 ----------
+            sc3Head.Click += delegate(object s2, EventArgs e2)
+            {
+                sc3Open = !sc3Open;
+                refreshMax();
+                layout();
+            };
+
+            logoutBtn.Click += delegate(object s2, EventArgs e2)
+            {
+                try { if (File.Exists(ScMaxTokenPath())) File.Delete(ScMaxTokenPath()); } catch { }
+                _scmaxToken = "";
+                _scmaxPlanShort = "";
+                try
+                {
+                    Dictionary<string, string> kv = new Dictionary<string, string>();
+                    kv["source"] = "auto";
+                    SaveConfigValues(iniPath, kv);
+                    _scmaxSource = "auto";
+                }
+                catch { }
+                try { HttpRequest(LocalUrl("/reload"), "GET", null, null); } catch { }
+                maxIn = false;
+                sc3Open = true;
+                refreshMax();
+                layout();
+                refreshStatus();
+            };
 
             getKey.Click += delegate(object s2, EventArgs e2) { try { Process.Start("https://sc3.ft07.com/sendkey"); } catch { } };
 
+            sendCodeBtn.Click += delegate(object s2, EventArgs e2)
+            {
+                string mail = (mailBox.Text ?? "").Trim();
+                if (mail.Length < 5 || mail.IndexOf('@') < 0)
+                {
+                    lblMaxInfo.Text = "请先填写正确的邮箱"; lblMaxInfo.ForeColor = CWarn; return;
+                }
+                lblMaxInfo.Text = "正在发送验证码…"; lblMaxInfo.ForeColor = CMuted;
+                Application.DoEvents();
+                try
+                {
+                    ScMaxSendCode(mail);
+                    lblMaxInfo.Text = "验证码已发送到 " + mail + "（约 5 分钟内有效）"; lblMaxInfo.ForeColor = COk;
+                }
+                catch (Exception ex) { lblMaxInfo.Text = ex.Message; lblMaxInfo.ForeColor = CErr; }
+            };
+
+            loginBtn.Click += delegate(object s2, EventArgs e2)
+            {
+                string mail = (mailBox.Text ?? "").Trim();
+                string code = (codeBox.Text ?? "").Trim();
+                if (code.Length < 4) { lblMaxInfo.Text = "请填写邮件里的验证码"; lblMaxInfo.ForeColor = CWarn; return; }
+                lblMaxInfo.Text = "正在登录…"; lblMaxInfo.ForeColor = CMuted;
+                Application.DoEvents();
+                try
+                {
+                    ScMaxLogin(mail, code);
+                    Dictionary<string, string> mkv = new Dictionary<string, string>();
+                    mkv["scmax_email"] = mail;
+                    mkv["source"] = "scmax";
+                    SaveConfigValues(iniPath, mkv);
+                    _scmaxSource = "scmax";
+                    codeBox.Text = "";
+                    maxIn = true;
+                    sc3Open = false;
+                    refreshMax();
+                    layout();
+                    refreshStatus();
+                    try { HttpRequest(LocalUrl("/reload"), "GET", null, null); } catch { }
+                }
+                catch (Exception ex) { lblMaxInfo.Text = ex.Message; lblMaxInfo.ForeColor = CErr; }
+            };
+
             test.Click += delegate(object s2, EventArgs e2)
             {
+                if (UseScMax())
+                {
+                    statusLines[2] = "正在测试 Max 连接…"; statusColors[2] = CMuted; statusCard.Invalidate(); Application.DoEvents();
+                    try
+                    {
+                        HttpJson(ScMaxApi + "/api/v1/messages/sync?after_id=0", null, _scmaxToken);
+                        ScMaxRefreshPlan(true);
+                        refreshMax();
+                        statusLines[2] = "Max 连接正常：" + (_scmaxPlanShort.Length > 0 ? _scmaxPlanShort : "已登录");
+                        statusColors[2] = COk;
+                    }
+                    catch (Exception ex)
+                    {
+                        statusLines[2] = "Max 连接失败：" + ex.Message + "（401 表示需要重新登录）";
+                        statusColors[2] = CErr;
+                    }
+                    statusCard.Invalidate();
+                    return;
+                }
                 string k = keyBox.Text.Trim();
-                if (k.Length == 0) { statusLines[2] = "请先填入 SendKey。"; statusColors[2] = CWarn; statusCard.Invalidate(); return; }
-                statusLines[2] = "正在测试连接…";
-                statusColors[2] = CMuted;
-                statusCard.Invalidate();
-                Application.DoEvents();
+                if (k.Length == 0) { statusLines[2] = "请先展开并填入 SendKey。"; statusColors[2] = CWarn; statusCard.Invalidate(); return; }
+                statusLines[2] = "正在测试连接…"; statusColors[2] = CMuted; statusCard.Invalidate(); Application.DoEvents();
                 try
                 {
                     string json = HttpRequest(Sc3LoginUrl, "POST", "sendkey=" + Uri.EscapeDataString(k), null);
@@ -1606,38 +2332,27 @@ internal static class Program
                         statusColors[2] = CErr;
                     }
                 }
-                catch (Exception ex)
-                {
-                    statusLines[2] = "测试失败：" + ex.Message;
-                    statusColors[2] = CErr;
-                }
+                catch (Exception ex) { statusLines[2] = "测试失败：" + ex.Message; statusColors[2] = CErr; }
                 statusCard.Invalidate();
             };
 
             save.Click += delegate(object s2, EventArgs e2)
             {
                 string k = keyBox.Text.Trim();
-                interval.CommitNow();          // 先落定输入框里正在编辑的值，再读取（自定义按钮不会让输入框失焦）
                 Dictionary<string, string> kv = new Dictionary<string, string>();
                 kv["sendkey"] = k;
                 kv["poll"] = pollChk.Checked ? "1" : "0";
-                kv["poll_interval"] = ((int)interval.Value).ToString(CultureInfo.InvariantCulture);
                 kv["toast_tag"] = tagChk.Checked ? "1" : "0";
-                try
-                {
-                    SaveConfigValues(iniPath, kv);
-                }
+                if (mailBox.Text.Trim().Length > 0) kv["scmax_email"] = mailBox.Text.Trim();
+                try { SaveConfigValues(iniPath, kv); }
                 catch (Exception ex)
                 {
-                    statusLines[2] = "写入配置失败：" + ex.Message;
-                    statusColors[2] = CErr;
-                    statusCard.Invalidate();
-                    return;
+                    statusLines[2] = "写入配置失败：" + ex.Message; statusColors[2] = CErr; statusCard.Invalidate(); return;
                 }
                 string hint = (k.Length > 0 && !k.StartsWith("sctp", StringComparison.OrdinalIgnoreCase)) ? "（注意：SC3 的 SendKey 通常以 sctp 开头）" : "";
                 try
                 {
-                    HttpRequest("http://127.0.0.1:" + _port + "/reload", "GET", null, null);
+                    HttpRequest(LocalUrl("/reload"), "GET", null, null);
                     statusLines[2] = "已保存并已通知守护进程重载。" + hint;
                     statusColors[2] = COk;
                 }
@@ -1646,6 +2361,8 @@ internal static class Program
                     statusLines[2] = "已保存，但守护进程未响应（" + ex.Message + "），下次启动生效。" + hint;
                     statusColors[2] = CWarn;
                 }
+                refreshMax();
+                layout();
                 statusCard.Invalidate();
             };
 
@@ -1653,24 +2370,20 @@ internal static class Program
             {
                 try
                 {
-                    string rj = HttpRequest("http://127.0.0.1:" + _port + "/sync?full=1", "GET", null, null);
+                    string rj = HttpRequest(LocalUrl("/sync?full=1"), "GET", null, null);
                     statusLines[2] = "已重新拉取服务器历史通知：" + rj;
                     statusColors[2] = COk;
                 }
-                catch (Exception ex)
-                {
-                    statusLines[2] = "同步请求失败：" + ex.Message;
-                    statusColors[2] = CErr;
-                }
+                catch (Exception ex) { statusLines[2] = "同步请求失败：" + ex.Message; statusColors[2] = CErr; }
                 statusCard.Invalidate();
             };
 
             close.Click += delegate(object s2, EventArgs e2) { f.Close(); };
 
-            f.Shown += delegate { try { f.Invalidate(true); f.Update(); } catch { } };
-            f.Shown += delegate { try { f.ActiveControl = null; } catch { } };
+            f.Shown += delegate { try { f.ActiveControl = null; layout(); f.Invalidate(true); f.Update(); } catch { } };
             ApplyDarkScrollbars(keyBox);
-            ApplyDarkScrollbars(interval);
+            refreshMax();
+            layout();
             refreshStatus();
             ApplyDarkTitleBar(f.Handle);
             Application.Run(f);
@@ -1833,7 +2546,6 @@ internal static class Program
     private static readonly Color CPreviewDim = Color.FromArgb(0x63, 0x69, 0x72);   // 列表预览：普通行
     // 控件状态色（原先各自内联，值不变，只是收敛到一处）
     private static readonly Color CIconMuted = Color.FromArgb(0xc2, 0xc8, 0xd1);    // 眼睛等次要图标
-    private static readonly Color CSelectBg = Color.FromArgb(0x4a, 0x59, 0x9e);     // 输入框选中高亮
     private static readonly Color CCapsuleTrack = Color.FromArgb(0x14, 0x16, 0x1a); // 胶囊滚动条轨道
     private static readonly Color CCapsuleThumb = Color.FromArgb(0x7b, 0x84, 0x93); // 胶囊滑块（悬停/拖动）
     private static readonly Color CCapsuleThumbDim = Color.FromArgb(0x4d, 0x54, 0x5e);
@@ -2124,162 +2836,7 @@ internal static class Program
         }
     }
 
-    private sealed class NumberField : Control
-    {
-        public int Minimum = 1;
-        public int Maximum = 9999;
-        public event EventHandler ValueChanged;
-        private int _value = 1;
-        private string _text = "";
-        private bool _editing;
-        private bool _selectAll;   // 点击进入编辑时全选，输入即替换（给出可见的“选中”效果）
-        private bool _focused;
-        private int _hoverBtn = -1;
 
-        public NumberField()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-            Font = FBase;
-            Cursor = Cursors.IBeam;
-        }
-
-        public int Value
-        {
-            get { return _value; }
-            set
-            {
-                int v = value;
-                if (v < Minimum) v = Minimum;
-                if (v > Maximum) v = Maximum;
-                bool changed = (v != _value);
-                _value = v;
-                _text = v.ToString(CultureInfo.InvariantCulture);
-                Invalidate();
-                if (changed && ValueChanged != null) ValueChanged(this, EventArgs.Empty);
-            }
-        }
-
-        private Rectangle UpRect { get { return new Rectangle(Width - 26, 2, 22, Height / 2 - 2); } }
-        private Rectangle DownRect { get { return new Rectangle(Width - 26, Height / 2, 22, Height / 2 - 2); } }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            using (SolidBrush pb = new SolidBrush(Parent != null ? Parent.BackColor : CPanel)) g.FillRectangle(pb, ClientRectangle);
-            Ui.Smooth(g);
-            using (System.Drawing.Drawing2D.GraphicsPath path = RoundRect(new Rectangle(0, 0, Width - 1, Height - 1), 8))
-            {
-                using (SolidBrush b = new SolidBrush(CField)) g.FillPath(b, path);
-                using (Pen pen = new Pen(_focused ? CAccent : CBorder)) g.DrawPath(pen, path);
-            }
-            string shown = _editing ? _text : _value.ToString(CultureInfo.InvariantCulture);
-            Rectangle tb = new Rectangle(11, 0, Width - 44, Height);
-            if (_editing && _selectAll && shown.Length > 0)
-            {
-                // 选中态：高亮框必须由「同一个墨迹框」派生（位置/尺寸都跟着墨迹走，不能用估算的偏移）
-                Rectangle tInk = IconInk(shown, Font);
-                int hx = tb.X - 3;      // 与 DrawInk(align=0) 的落位一致：墨迹左缘落在 tb.X
-                int hy = tb.Y + (tb.Height - tInk.Height) / 2 - 3;
-                using (System.Drawing.Drawing2D.GraphicsPath sp = RoundRect(new Rectangle(hx, hy, tInk.Width + 6, tInk.Height + 6), 4))
-                using (SolidBrush sb2 = new SolidBrush(CSelectBg)) g.FillPath(sb2, sp);
-            }
-            DrawInk(g, shown, Font, tb, CText, 0);
-            if (_editing && !_selectAll)
-            {
-                // 光标：未全选时在文字右侧画一根竖线
-                Rectangle cInk = IconInk(shown, Font);
-                int cx2 = tb.X + cInk.Width + 3;
-                using (Pen cp = new Pen(CText)) g.DrawLine(cp, cx2, Height / 2 - 8, cx2, Height / 2 + 8);
-            }
-            using (Pen pen = new Pen(CBorder)) g.DrawLine(pen, Width - 26, 5, Width - 26, Height - 6);
-            Font f = FIconSmall;
-            {
-                DrawInk(g, "\uE70E", f, UpRect, _hoverBtn == 0 ? CText : CMuted, 1);
-                DrawInk(g, "\uE70D", f, DownRect, _hoverBtn == 1 ? CText : CMuted, 1);
-            }
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            Focus();
-            if (UpRect.Contains(e.Location)) { Value = _value + 1; return; }
-            if (DownRect.Contains(e.Location)) { Value = _value - 1; return; }
-            _editing = true;
-            _selectAll = true;          // 点进来先全选：直接输入即可替换，且有可见的选中高亮
-            _text = _value.ToString(CultureInfo.InvariantCulture);
-            Invalidate();
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            int h = UpRect.Contains(e.Location) ? 0 : (DownRect.Contains(e.Location) ? 1 : -1);
-            // 光标按区域区分：箭头区用默认箭头，文本区才是输入光标（原来整控件都是 IBeam）
-            Cursor want = h >= 0 ? Cursors.Default : Cursors.IBeam;
-            if (Cursor != want) Cursor = want;
-            if (h != _hoverBtn) { _hoverBtn = h; Invalidate(); }
-        }
-
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hoverBtn = -1; Invalidate(); }
-
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); _focused = true; Invalidate(); }
-
-        protected override void OnLostFocus(EventArgs e)
-        {
-            base.OnLostFocus(e);
-            _focused = false;
-            Commit();
-        }
-
-        private void Commit()
-        {
-            int v;
-            if (int.TryParse(_text, out v)) Value = v;
-            _editing = false;
-            _selectAll = false;
-            _text = _value.ToString(CultureInfo.InvariantCulture);
-            Invalidate();
-        }
-
-        protected override void OnKeyPress(KeyPressEventArgs e)
-        {
-            base.OnKeyPress(e);
-            if (!_editing) { _editing = true; _text = ""; _selectAll = false; }
-            if (_selectAll && (char.IsDigit(e.KeyChar) || e.KeyChar == (char)8)) { _text = ""; _selectAll = false; }
-            if (e.KeyChar == (char)13) { Commit(); _selectAll = false; e.Handled = true; return; }
-            if (e.KeyChar == (char)27) { _editing = false; _text = _value.ToString(CultureInfo.InvariantCulture); Invalidate(); e.Handled = true; return; }
-            if (e.KeyChar == (char)8) { if (_text.Length > 0) _text = _text.Substring(0, _text.Length - 1); Invalidate(); e.Handled = true; return; }
-            if (!char.IsDigit(e.KeyChar)) { e.Handled = true; return; }
-            if (_text.Length >= 5) { e.Handled = true; return; }
-            _text += e.KeyChar;
-            ApplyText();          // 即时生效：不必等回车/失焦（自定义按钮不会让输入框失焦，否则输入会被丢掉）
-            Invalidate();
-        }
-
-        // 输入框当前文本若合法则立即生效（供键盘输入与保存前调用）
-        private void ApplyText()
-        {
-            int v;
-            if (int.TryParse(_text, out v))
-            {
-                if (v < Minimum) v = Minimum;
-                if (v > Maximum) v = Maximum;
-                if (v != _value)
-                {
-                    _value = v;
-                    if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
-                }
-            }
-        }
-
-        // 供外部（如保存按钮）在读取 Value 之前强制落定当前输入
-        public void CommitNow()
-        {
-            if (_editing) ApplyText();
-            Commit();
-        }
-    }
 
     private sealed class CapsuleBar : Control
     {
@@ -2707,6 +3264,30 @@ internal static class Program
         c.Checked = isChecked;
         c.SetBounds(x, y, w, 24);
         return c;
+    }
+
+    // 圆角输入框外壳：面板负责画边框，Inner 是真正的 TextBox（与 SendKey 框同一形制）
+    private static Panel FieldWrap(TextBox inner, int width, int height)
+    {
+        Panel wrap = new Panel();
+        wrap.Size = new Size(width, height);
+        wrap.BackColor = CField;
+        wrap.Paint += delegate(object s2, PaintEventArgs e2)
+        {
+            Graphics kg = e2.Graphics;
+            using (SolidBrush pb = new SolidBrush(wrap.Parent != null ? wrap.Parent.BackColor : CPanel))
+                kg.FillRectangle(pb, wrap.ClientRectangle);
+            Ui.Smooth(kg);
+            Ui.Surface(kg, new Rectangle(0, 0, wrap.Width - 1, wrap.Height - 1), Ui.RadiusCard, Ui.SurfaceKind.Field);
+        };
+        inner.BorderStyle = BorderStyle.None;
+        inner.BackColor = CField;
+        inner.ForeColor = CText;
+        inner.Font = FBase;
+        inner.SetBounds(12, 5, width - 24, 22);
+        inner.TabStop = false;
+        wrap.Controls.Add(inner);
+        return wrap;
     }
 
     private static Button FlatButton(string text, string glyph, int x, int y, int w, bool primary)
@@ -4074,6 +4655,7 @@ internal static class Program
             all.Sort(delegate(Notice x, Notice y) { return string.CompareOrdinal(y.Time, x.Time); });
 
             HashSet<string> readIds = new HashSet<string>();
+            List<string> readOrder = new List<string>();   // 按文件顺序，保证截断时丢的是最老而不是随机
             try
             {
                 if (File.Exists(_readPath))
@@ -4081,11 +4663,11 @@ internal static class Program
                     foreach (string rl in File.ReadAllLines(_readPath))
                     {
                         string rt = rl.Trim();
-                        if (rt.Length > 0) readIds.Add(rt);
+                        if (rt.Length > 0 && readIds.Add(rt)) readOrder.Add(rt);
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { Log("viewer read ids load error: " + ex.Message); }
 
             Font fontBase, fontSmall, fontChip, fontTitle, fontHead;
             fontBase = FBase;
@@ -4212,11 +4794,15 @@ internal static class Program
             cleanBtn.Height = Metrics.CatBtnH;
             Button markAllBtn = FlatButton("", "\uE8FB", catBtnX - 60, catBtnY, 28, false);
             markAllBtn.Height = Metrics.CatBtnH;
+            // E72C Refresh：立即同步一次（与「全部已读」同一行左侧）
+            Button syncBtn = FlatButton("", "\uE72C", catBtnX - 90, catBtnY, 28, false);
+            syncBtn.Height = Metrics.CatBtnH;
 
             ToolTip tips = new ToolTip();
             tips.SetToolTip(markAllBtn, "全部标记为已读");
+            tips.SetToolTip(syncBtn, "立即同步（拉取新消息）");
             tips.SetToolTip(cleanBtn, "清理通知");
-            tips.SetToolTip(settingsBtn, "设置 SendKey / 轮询");
+            tips.SetToolTip(settingsBtn, "设置：接收通道 / 通知外观");
 
             catHead.Paint += delegate(object sender2, PaintEventArgs e2)
             {
@@ -4224,6 +4810,7 @@ internal static class Program
             };
             catHead.Controls.Add(catTitle);
             catHead.Controls.Add(markAllBtn);
+            catHead.Controls.Add(syncBtn);
             catHead.Controls.Add(cleanBtn);
             catHead.Controls.Add(settingsBtn);
 
@@ -4738,13 +5325,13 @@ internal static class Program
             {
                 try
                 {
-                    List<string> rl2 = new List<string>(readIds);
-                    int st = rl2.Count > 3000 ? rl2.Count - 3000 : 0;
+                    foreach (string rid in readIds) if (!readOrder.Contains(rid)) readOrder.Add(rid);
+                    int st = readOrder.Count > 3000 ? readOrder.Count - 3000 : 0;
                     StringBuilder sb2 = new StringBuilder();
-                    for (int i = st; i < rl2.Count; i++) sb2.Append(rl2[i]).Append(Environment.NewLine);
-                    File.WriteAllText(_readPath, sb2.ToString(), new UTF8Encoding(false));
+                    for (int i = st; i < readOrder.Count; i++) sb2.Append(readOrder[i]).Append(Environment.NewLine);
+                    lock (_storeLock) ReplaceFileWithRetry(_readPath, sb2.ToString());
                 }
-                catch { }
+                catch (Exception ex) { Log("viewer persist read error: " + ex.Message); }
                 ClearToastsIfAllRead();   // 标记已读后：若已无未读，顺手清掉操作中心残留
             };
             Action<string> markReadById = delegate(string rid)
@@ -4842,6 +5429,35 @@ internal static class Program
                 refreshList();
                 ClearWindowsToasts();    // 方案 A：清理时清空操作中心
                 Log("cleanup: " + act + " -> " + all.Count + " left");
+            };
+            syncBtn.Click += delegate(object sender2, EventArgs e2)
+            {
+                syncBtn.Enabled = false;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { HttpRequest(LocalUrl("/sync"), "GET", null, null); }
+                    catch (Exception ex) { Log("viewer manual sync failed: " + ex.Message); }
+                    Thread.Sleep(1200);   // 等守护进程拉取落盘后再刷新列表
+                    try
+                    {
+                        form.BeginInvoke((MethodInvoker)delegate
+                        {
+                            try
+                            {
+                                List<Notice> fresh = LoadStore(500);
+                                fresh.Sort(delegate(Notice x, Notice y) { return string.CompareOrdinal(y.Time, x.Time); });
+                                all.Clear();
+                                all.AddRange(fresh);
+                                rebuildChips();
+                                refreshList();
+                                Log("viewer manual sync: " + all.Count + " notices");
+                            }
+                            catch (Exception ex2) { Log("viewer manual sync refresh failed: " + ex2.Message); }
+                            finally { syncBtn.Enabled = true; }
+                        });
+                    }
+                    catch { }
+                });
             };
             settingsBtn.Click += delegate(object sender2, EventArgs e2) { OpenSettings(); };
             closeBtn.Click += delegate(object sender2, EventArgs e2) { form.Close(); };
@@ -4943,8 +5559,9 @@ internal static class Program
         return -1;
     }
 
-    private static bool ReadRequest(NetworkStream stream, out string method, out string target, out string headers, out string body)
+    private static bool ReadRequest(NetworkStream stream, out string method, out string target, out string headers, out string body, out bool tooLarge)
     {
+        tooLarge = false;
         method = "";
         target = "";
         headers = "";
@@ -4991,6 +5608,25 @@ internal static class Program
             }
         }
 
+        if (contentLength > MaxRequestBodyBytes)
+        {
+            // 超限：丢弃最多 4 MB 再回 413，让 curl / fetch 能正常收到响应而不是「连接被重置」
+            tooLarge = true;
+            long remain = Math.Min(contentLength, 4L * 1024 * 1024);
+            try { remain -= Math.Max(0, data.Length - (headerEnd + 4)); } catch { }
+            while (remain > 0 && DateTime.UtcNow < deadline)
+            {
+                if (stream.DataAvailable)
+                {
+                    int n = stream.Read(buf, 0, (int)Math.Min(buf.Length, remain));
+                    if (n <= 0) break;
+                    remain -= n;
+                }
+                else Thread.Sleep(5);
+            }
+            return true;
+        }
+
         int bodyStart = headerEnd + 4;
         MemoryStream bodyMs = new MemoryStream();
         if (data.Length > bodyStart) bodyMs.Write(data, bodyStart, data.Length - bodyStart);
@@ -5009,6 +5645,14 @@ internal static class Program
         }
         body = Encoding.UTF8.GetString(bodyMs.ToArray());
         return true;
+    }
+
+    // 内部进程（设置页 / 查看器）访问守护进程时要带上 token（token 为空时就是裸 URL）
+    private static string LocalUrl(string pathAndQuery)
+    {
+        string u = "http://127.0.0.1:" + _port + pathAndQuery;
+        if (_token == null || _token.Length == 0) return u;
+        return u + (pathAndQuery.IndexOf('?') >= 0 ? "&" : "?") + "token=" + Uri.EscapeDataString(_token);
     }
 
     private static bool TokenOk(string headers, string query)
@@ -5119,11 +5763,26 @@ internal static class Program
         return s.Substring(0, max) + "…";
     }
 
+    private static string ReasonFor(int status)
+    {
+        switch (status)
+        {
+            case 200: return "OK";
+            case 400: return "Bad Request";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
+            case 413: return "Payload Too Large";
+            case 500: return "Internal Server Error";
+            default: return "OK";
+        }
+    }
+
     private static void Respond(NetworkStream stream, int status, string json)
     {
         byte[] payload = Encoding.UTF8.GetBytes(json);
         string head = "HTTP/1.1 " + status.ToString(CultureInfo.InvariantCulture) + " " +
-            (status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 403 ? "Forbidden" : status == 404 ? "Not Found" : "Method Not Allowed") +
+            ReasonFor(status) +
             "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + payload.Length.ToString(CultureInfo.InvariantCulture) +
             "\r\nConnection: close\r\n\r\n";
         byte[] headBytes = Encoding.UTF8.GetBytes(head);
