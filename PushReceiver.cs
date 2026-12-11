@@ -5526,15 +5526,7 @@ internal static class Program
             refreshList();
             if (wantId != null && wantId.Length > 0)
             {
-                for (int i = 0; i < all.Count; i++)
-                {
-                    if (all[i].Id == wantId && all[i].Tags.Count > 0)
-                    {
-                        int pos = chipFilters.IndexOf(all[i].Tags[0]);
-                        if (pos > 0) { chipSel = pos; chipFilter = chipFilters[pos]; relayoutChips(); refreshList(); }
-                        break;
-                    }
-                }
+                // 点通知打开详情时不再隐式切换标签筛选：列表范围必须与高亮的 chip 一致（曾出现「筛选到该标签但 chip 仍高亮全部」）
                 for (int i = 0; i < view.Count; i++)
                 {
                     if (view[i].Id == wantId) { list.SelectedIndex = i; showCurrent(); markReadById(wantId); break; }
